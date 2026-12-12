@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import json
 
-from .translator import CPP_KEYWORDS, TranspileError
+from .translator import CPP_KEYWORDS, TranspileError, allocate_range_name
 
 
 BUILTINS = {"input", "int", "str", "bool", "range", "print", "map", "len", "abs"}
@@ -365,11 +365,12 @@ class NativeEmitter:
         step = args[2] if len(args) == 3 else ast.Constant(1)
         modified = self._assigned(node.body) | {node.target.id}
         bounds = []
-        for purpose, arg in zip(("range_start", "range_stop", "range_step"), (start, stop, step)):
+        target = self._name(node.target.id)
+        for purpose, arg in zip(("start", "stop", "step"), (start, stop, step)):
             expression = self._expr(arg, initialized)
             literal = self._literal_int(arg)
             if literal is None and not (isinstance(arg, ast.Name) and arg.id not in modified):
-                name = self._temporary(purpose)
+                name = allocate_range_name(target, purpose, self.source_names, self.used_names)
                 self._line(f"const {self.int_type} {name} = {expression};")
                 expression = name
             bounds.append(expression)
@@ -381,7 +382,7 @@ class NativeEmitter:
             self.headers.add("stdexcept")
             self._line(f'if ({stride} == 0) throw runtime_error("range step cannot be zero");')
         local = id(node) in self.local_targets
-        counter = self._name(node.target.id) if local else self._temporary("range_index")
+        counter = target if local else allocate_range_name(target, "roop", self.source_names, self.used_names)
         test = f"{counter} < {upper}" if step_value is not None and step_value > 0 else f"{counter} > {upper}" if step_value is not None else f"({stride} > 0 ? {counter} < {upper} : {counter} > {upper})"
         increment = f"++{counter}" if step_value == 1 else f"--{counter}" if step_value == -1 else f"{counter} += {stride}"
         if step_value not in {1, -1}:

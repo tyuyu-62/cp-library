@@ -373,6 +373,18 @@ def sanitize_name(name: str) -> str:
     return name
 
 
+def allocate_range_name(target: str, role: str, reserved: set[str], used: set[str]) -> str:
+    stem = target.rstrip("_") or "index"
+    base = sanitize_name(f"{stem}_{role}")
+    name = base
+    suffix = 2
+    while name in reserved or name in used:
+        name = f"{base}_{suffix}"
+        suffix += 1
+    used.add(name)
+    return name
+
+
 def cpp_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
@@ -3431,6 +3443,7 @@ class FunctionContext:
     rebound_expressions: dict[str, str] = field(default_factory=dict)
     call_aliases: dict[str, str] = field(default_factory=dict)
     forward_functions: set[str] = field(default_factory=set)
+    range_names: set[str] = field(default_factory=set)
     generator_result: str | None = None
     return_type: Type | None = None
 
@@ -3470,6 +3483,14 @@ class CppGenerator:
         }
         self.optimization_planner = OptimizationPlanner(self.analyzer)
         self.direct_ranges: dict[ast.For, bool] = {}
+        self.range_reserved = {"py_range_count"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                self.range_reserved.add(sanitize_name(node.id))
+            elif isinstance(node, ast.arg):
+                self.range_reserved.add(sanitize_name(node.arg))
+            elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                self.range_reserved.add(sanitize_name(node.name))
         self.external_writes = {name for n in ast.walk(tree) if isinstance(n, (ast.Global, ast.Nonlocal)) for name in n.names}
         self.program_ir = self._build_program_ir()
         self.lines: list[str] = []
@@ -6630,6 +6651,9 @@ T py_heappop(vector<T>& a) {
         self.indent -= 1
         self.emit("}")
 
+    def range_name(self, target: ast.Name, role: str) -> str:
+        return allocate_range_name(target.id, role, self.range_reserved, self.context.range_names)
+
     def reverse_range_slice_for(self, node: ast.For) -> bool:
         iterator = node.iter
         if not (
@@ -6657,11 +6681,11 @@ T py_heappop(vector<T>& a) {
             start, stop, step = self.expr(args[0]), self.expr(args[1]), "1"
         else:
             start, stop, step = self.expr(args[0]), self.expr(args[1]), self.expr(args[2])
-        start_name = self.context.temporary("range_start")
-        stop_name = self.context.temporary("range_stop")
-        step_name = self.context.temporary("range_step")
-        count_name = self.context.temporary("range_count")
-        loop_variable = self.context.temporary("range")
+        start_name = self.range_name(node.target, "start")
+        stop_name = self.range_name(node.target, "stop")
+        step_name = self.range_name(node.target, "step")
+        count_name = self.range_name(node.target, "count")
+        loop_variable = self.range_name(node.target, "roop")
         self.emit(f"i64 {start_name} = {start};")
         self.emit(f"i64 {stop_name} = {stop};")
         self.emit(f"i64 {step_name} = {step};")
@@ -6759,16 +6783,15 @@ T py_heappop(vector<T>& a) {
             self.fail("range expects one to three arguments", call)
         if not isinstance(node.target, ast.Name):
             self.fail("range target must be a name", node.target)
-        target = self.target(node.target)
-        loop_variable = self.context.temporary("range")
+        loop_variable = self.range_name(node.target, "roop")
         if len(args) == 1:
             start, stop, step = "0", self.expr(args[0]), "1"
         elif len(args) == 2:
             start, stop, step = self.expr(args[0]), self.expr(args[1]), "1"
         else:
             start, stop, step = self.expr(args[0]), self.expr(args[1]), self.expr(args[2])
-        start_name = self.context.temporary("range_start")
-        stop_name = self.context.temporary("range_stop")
+        start_name = self.range_name(node.target, "start")
+        stop_name = self.range_name(node.target, "stop")
         self.emit(f"i64 {start_name} = {start};")
         self.emit(f"i64 {stop_name} = {stop};")
         start, stop = start_name, stop_name
@@ -6777,7 +6800,7 @@ T py_heappop(vector<T>& a) {
             increment = "++" + loop_variable if step == "1" else "--" + loop_variable
             self.emit(f"for (i64 {loop_variable} = {start}; {condition}; {increment}) {{")
         else:
-            step_name = self.context.temporary("step")
+            step_name = self.range_name(node.target, "step")
             self.emit(f"i64 {step_name} = {step};")
             self.emit(f"if ({step_name} == 0) throw runtime_error(\"range() arg 3 must not be zero\");")
             self.emit(f"for (i64 {loop_variable} = {start}; ({step_name} > 0 ? {loop_variable} < {stop} : {loop_variable} > {stop}); {loop_variable} += {step_name}) {{")
@@ -7374,11 +7397,11 @@ T py_heappop(vector<T>& a) {
                 arguments.insert(0, "0")
             if len(arguments) == 2:
                 arguments.append("1")
-            start, stop, step = [self.context.temporary("reduce_bound") for _ in range(3)]
+            start, stop, step = [self.range_name(clause.target, role) for role in ("start", "stop", "step")]
             for variable, expression in zip((start, stop, step), arguments):
                 parts.append(f"    i64 {variable} = {expression};")
             parts.append(f'    if ({step} == 0) throw runtime_error("range() arg 3 must not be zero");')
-            index = self.context.temporary("reduce_index")
+            index = self.range_name(clause.target, "roop")
             header = f"for (__int128 {index} = {start}; ({step} > 0 ? {index} < {stop} : {index} > {stop}); {index} += {step}) {{"
             item = f"static_cast<i64>({index})"
         else:
@@ -7529,11 +7552,11 @@ T py_heappop(vector<T>& a) {
                 else:
                     self.fail("range expects one to three arguments", generator.iter)
                 bind_target()
-                start_name = self.context.temporary("range_start")
-                stop_name = self.context.temporary("range_stop")
-                step_name = self.context.temporary("range_step")
-                count_name = self.context.temporary("range_count")
-                offset = self.context.temporary("range_offset")
+                start_name = self.range_name(generator.target, "start")
+                stop_name = self.range_name(generator.target, "stop")
+                step_name = self.range_name(generator.target, "step")
+                count_name = self.range_name(generator.target, "count")
+                offset = self.range_name(generator.target, "roop")
                 parts.append(f"{prefix}i64 {start_name} = {start};")
                 parts.append(f"{prefix}i64 {stop_name} = {stop};")
                 parts.append(f"{prefix}i64 {step_name} = {step};")

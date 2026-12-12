@@ -405,27 +405,28 @@ class NativeCppGenerator(CppGenerator):
             expressions.insert(0, '0LL')
         if len(expressions) == 2:
             expressions.append('1LL')
-        start, stop, step = [self.context.temporary('range_' + kind) for kind in ('start', 'stop', 'step')]
+        variable = self.range_name(node.target, 'roop')
+        stop = self.range_name(node.target, 'stop')
         unit_step = arguments[2] in {(1, 1), (-1, -1)}
         if len(node.iter.args) == 1:
             start = '0'
         else:
+            start = self.range_name(node.target, 'start')
             self.emit(f'const long long {start} = static_cast<long long>({expressions[0]});')
         self.emit(f'const long long {stop} = static_cast<long long>({expressions[1]});')
         if not unit_step or len(node.iter.args) == 3 and not isinstance(node.iter.args[2], ast.Constant):
+            step = self.range_name(node.target, 'step')
             self.emit(f'const long long {step} = static_cast<long long>({expressions[2]});')
         if unit_step:
-            variable = self.context.temporary('range')
             positive = arguments[2] == (1, 1)
             self.emit(f'for (long long {variable} = {start}; {variable} {"<" if positive else ">"} {stop}; {"++" if positive else "--"}{variable}) {{')
         else:
-            count = self.context.temporary('range_remaining')
-            variable = self.context.temporary('range')
+            count = self.range_name(node.target, 'remaining')
             self.emit(f'if ({step} == 0) throw runtime_error("range() arg 3 must not be zero");')
             distance = f'({step} > 0 ? static_cast<CP_NATIVE_WIDE>({stop}) - {start} : static_cast<CP_NATIVE_WIDE>({start}) - {stop})'
             width = f'({step} > 0 ? static_cast<CP_NATIVE_WIDE>({step}) : -static_cast<CP_NATIVE_WIDE>({step}))'
-            delta = self.context.temporary('range_distance')
-            stride = self.context.temporary('range_stride')
+            delta = self.range_name(node.target, 'distance')
+            stride = self.range_name(node.target, 'stride')
             self.emit(f'CP_NATIVE_WIDE {delta} = {distance}, {stride} = {width};')
             self.emit(f'unsigned long long {count} = {delta} > 0 ? static_cast<unsigned long long>(({delta} - 1) / {stride} + 1) : 0ULL;')
             self.emit(f'long long {variable} = {start};')
