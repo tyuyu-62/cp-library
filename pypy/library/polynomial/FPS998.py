@@ -10,6 +10,7 @@ operations require their transform length to be at most 2^23.
 
 from array import array
 import random
+from typing import Sequence, overload
 
 MOD = 998244353
 _IMAG = 911660635
@@ -4016,6 +4017,64 @@ def polynomial_resultant(
     return result * pow(b[0], len(a) - 1, MOD) % MOD
 
 
+def _check_fps_window(lo, hi, precision):
+    if not 0 <= lo <= hi <= precision:
+        raise ValueError("FPS window requires 0 <= lo <= hi <= precision")
+
+
+def _window_ntt_size(left_length, right_length, lo, hi):
+    length = max(left_length, right_length, hi, left_length + right_length - 1 - lo)
+    return 1 << (length - 1).bit_length()
+
+
+def _fps_product_window(left, right, lo, hi):
+    a, start_a = left
+    b, start_b = right
+    origin = start_a + start_b
+    start = max(lo, origin)
+    stop = min(hi, origin + len(a) + len(b) - 1)
+    if not a or not b or start >= stop:
+        return [], min(start, hi)
+    end = stop - origin
+    square = a is b
+    a = a[:end] if len(a) > end else a
+    b = a if square else b[:end] if len(b) > end else b
+    begin = start - origin
+    if min(len(a), len(b)) <= 60:
+        if not begin or 2 * (end - begin) >= len(a) + len(b) - 1:
+            return _convolution(a, b)[begin:end], start
+        size = 0
+    else:
+        size = _window_ntt_size(len(a), len(b), begin, end)
+    if (end - begin) * min(len(a), len(b)) <= max(3600, size * size.bit_length()):
+        result = []
+        for degree in range(begin, end):
+            value = 0
+            first = max(0, degree - len(b) + 1)
+            last = min(len(a), degree + 1)
+            for i in range(first, last):
+                value += a[i] * b[degree - i]
+                if i & 7 == 7:
+                    value %= MOD
+            result.append(value % MOD)
+        return result, start
+    if not size or size >= len(a) + len(b) - 1:
+        return _convolution(a, b)[begin:end], start
+    x = a + [0] * (size - len(a))
+    _butterfly(x)
+    if a is b:
+        for i in range(size):
+            x[i] = x[i] * x[i] % MOD
+    else:
+        y = b + [0] * (size - len(b))
+        _butterfly(y)
+        for i in range(size):
+            x[i] = x[i] * y[i] % MOD
+    _butterfly_inv(x)
+    inverse = pow(size, -1, MOD)
+    return [x[i] * inverse % MOD for i in range(begin, end)], start
+
+
 class FPS:
     """Represent coefficients modulo 998244353 known through degree deg - 1.
     Coefficients omitted within that range are zero, and operations that
@@ -4033,7 +4092,7 @@ class FPS:
         O(min(len(coeffs), deg)) for construction.
     """
 
-    __slots__ = ("_coeffs", "_deg")
+    __slots__ = ("_coeffs", "_deg", "_lo")
 
     def __init__(self, coeffs: list[int], deg: int = -1) -> None:
         """Copy the coefficients below degree deg, in increasing degree order.
@@ -4052,13 +4111,101 @@ class FPS:
             deg = len(coeffs)
         self._coeffs = coeffs[:deg]
         self._deg = deg
+        self._lo = 0
 
     @staticmethod
-    def _from_coeffs(coeffs, deg):
+    def _from_coeffs(coeffs, deg) -> "FPS":
         result = object.__new__(FPS)
         result._coeffs = coeffs
         result._deg = deg
+        result._lo = 0
         return result
+
+    def _with_coeffs(self, coeffs, deg, lo):
+        if isinstance(self, FPSWindow):
+            return FPSWindow._from_window(coeffs, deg, lo)
+        if lo and coeffs:
+            coeffs = [0] * lo + coeffs
+        return FPS._from_coeffs(coeffs, deg)
+
+    def _segment(self, lo, hi):
+        start = max(lo, self._lo)
+        left = start - self._lo
+        right = hi - self._lo
+        if right <= left or len(self._coeffs) <= left:
+            return [], min(start, hi)
+        if not left and right >= len(self._coeffs):
+            return self._coeffs, start
+        return self._coeffs[left:right], start
+
+    def coef(self, n: int) -> int:
+        """Return the coefficient of x**n.
+
+        Constraints:
+            0 <= n < deg; raises IndexError otherwise.
+
+        Time:
+            O(1).
+
+        Space:
+            O(1).
+        """
+        if not 0 <= n < self._deg:
+            raise IndexError("FPS coefficient index is outside the known precision")
+        i = n - self._lo
+        return self._coeffs[i] if 0 <= i < len(self._coeffs) else 0
+
+    def window(self, lo: int, hi: int) -> "FPSWindow":
+        """Keep degrees in [lo, hi), setting lower coefficients to zero.
+        Return an independent FPSWindow with precision hi.
+
+        Constraints:
+            0 <= lo <= hi <= deg.
+
+        Time:
+            O(1 + K), where K is the number of copied coefficients.
+
+        Space:
+            O(K).
+        """
+        _check_fps_window(lo, hi, self._deg)
+        coeffs, start = self._segment(lo, hi)
+        if coeffs is self._coeffs:
+            coeffs = coeffs.copy()
+        return FPSWindow._from_window(coeffs, hi, start)
+
+    def mul_window(self, other, lo: int, hi: int) -> "FPSWindow":
+        """Return the product with other projected to degrees [lo, hi) as an FPSWindow.
+
+        Constraints:
+            other is an FPS, coefficient list, or integer.
+            0 <= lo <= hi <= the common precision.
+
+        Time:
+            O(L log(L + 1) + 1), where L is the sum of the stored input lengths.
+
+        Space:
+            O(L + 1).
+        """
+        left, right = self._window_parts(other, lo, hi)
+        coeffs, start = _fps_product_window(left, right, lo, hi)
+        return FPSWindow._from_window(coeffs, hi, start)
+
+    def _window_parts(self, other, lo, hi):
+        limit = min(self._deg, other._deg) if isinstance(other, FPS) else self._deg
+        _check_fps_window(lo, hi, limit)
+        left = self._segment(0, hi)
+        if other is self:
+            right = left
+        elif isinstance(other, FPS):
+            right = other._segment(0, hi)
+        elif isinstance(other, list):
+            right = other[:hi], 0
+        elif isinstance(other, int):
+            right = ([other % MOD] if hi and other % MOD else []), 0
+        else:
+            raise TypeError("FPS operand must be a series, coefficient list, or integer")
+        return left, right
 
     @property
     def deg(self) -> int:
@@ -4089,7 +4236,13 @@ class FPS:
         """
         return self._deg
 
-    def __getitem__(self, i: int | slice):
+    @overload
+    def __getitem__(self, i: int) -> int: ...
+
+    @overload
+    def __getitem__(self, i: slice) -> "FPS": ...
+
+    def __getitem__(self, i: int | slice) -> "int | FPS":
         """Return the coefficient of x**i, or an independent copy for [:].
 
         Constraints:
@@ -4105,9 +4258,7 @@ class FPS:
             if i == slice(None):
                 return self.copy()
             raise TypeError("FPS supports only the full slice [:]")
-        if not 0 <= i < self._deg:
-            raise IndexError("FPS coefficient index is outside the known precision")
-        return self._coeffs[i] if i < len(self._coeffs) else 0
+        return self.coef(i)
 
     def __setitem__(self, i: int, value: int) -> None:
         """Set the coefficient of x**i to value modulo 998244353 at the same precision.
@@ -4128,7 +4279,17 @@ class FPS:
         value %= MOD
         coeffs = self._coeffs
         size = len(coeffs)
-        if i < size:
+        if not coeffs and isinstance(self, FPSWindow):
+            if value:
+                self._lo = i
+                coeffs.append(value)
+            return
+        i -= self._lo
+        if i < 0:
+            if value:
+                self._coeffs = [value] + [0] * (-i - 1) + coeffs
+                self._lo += i
+        elif i < size:
             coeffs[i] = value
         elif value:
             coeffs.extend([0] * (i - size))
@@ -4146,7 +4307,7 @@ class FPS:
         Space:
             O(N).
         """
-        return self._from_coeffs(self._coeffs.copy(), self._deg)
+        return self._with_coeffs(self._coeffs.copy(), self._deg, self._lo)
 
     def to_list(self) -> list[int]:
         """Return a new list of all deg known coefficients, including trailing zeros.
@@ -4160,7 +4321,7 @@ class FPS:
         Space:
             O(deg).
         """
-        coeffs = self._coeffs.copy()
+        coeffs = [0] * self._lo + self._coeffs if self._lo else self._coeffs.copy()
         coeffs += [0] * (self._deg - len(coeffs))
         return coeffs
 
@@ -4194,7 +4355,7 @@ class FPS:
         size = len(self._coeffs)
         while size and not self._coeffs[size - 1]:
             size -= 1
-        return f"FPS({self._prefix(size)!r}, deg={self._deg})"
+        return f"FPS({self._coeffs[:size]!r}, deg={self._deg})"
 
     def __eq__(self, other):
         """Compare precision and all known coefficients with another FPS.
@@ -4213,6 +4374,18 @@ class FPS:
         if self._deg != other._deg:
             return False
         left, right = self._coeffs, other._coeffs
+        if self._lo != other._lo:
+            if self._lo > other._lo:
+                left, right = right, left
+            skipped = abs(self._lo - other._lo)
+            for i in range(min(skipped, len(left))):
+                if left[i]:
+                    return False
+            for i, value in enumerate(right):
+                index = i + skipped
+                if value != (left[index] if index < len(left) else 0):
+                    return False
+            return all(not left[i] for i in range(skipped + len(right), len(left)))
         if len(left) == len(right):
             return left == right
         if len(left) < len(right):
@@ -4226,7 +4399,26 @@ class FPS:
         return True
 
     def _prefix(self, deg):
+        if self._lo:
+            coeffs, start = self._segment(0, deg)
+            return [0] * start + coeffs if coeffs else []
         return self._coeffs[:deg] if len(self._coeffs) > deg else self._coeffs
+
+    def _window_sum(self, other, sign, reflected=False):
+        precision = min(self._deg, other._deg) if isinstance(other, FPS) else self._deg
+        left, right = self._window_parts(other, 0, precision)
+        if reflected:
+            left, right = right, left
+        offsets = [start for coeffs, start in (left, right) if coeffs]
+        start = min(offsets, default=precision)
+        left_coeffs, left_start = left
+        right_coeffs, right_start = right
+        if left_coeffs and left_start > start:
+            left_coeffs = [0] * (left_start - start) + left_coeffs
+        if right_coeffs and right_start > start:
+            right_coeffs = [0] * (right_start - start) + right_coeffs
+        operation = fps_add if sign == 1 else fps_sub
+        return FPSWindow._from_window(operation(left_coeffs, right_coeffs), precision, start)
 
     def truncate(self, deg: int):
         """Return an independent series with only the coefficients below degree deg known.
@@ -4242,7 +4434,7 @@ class FPS:
         """
         if not 0 <= deg <= self._deg:
             raise ValueError("FPS truncate requires a precision between 0 and deg")
-        return self._from_coeffs(self._coeffs[:deg], deg)
+        return self._with_coeffs(self._coeffs[:max(0, deg - self._lo)], deg, min(self._lo, deg))
 
     def _parts(self, other, deg=None):
         is_fps = isinstance(other, FPS)
@@ -4274,6 +4466,8 @@ class FPS:
         Space:
             O(k).
         """
+        if isinstance(other, (FPS, list, int)) and (self._lo or getattr(other, "_lo", 0)):
+            return self._window_sum(other, 1)
         parts = self._parts(other)
         if parts is None:
             return NotImplemented
@@ -4294,6 +4488,8 @@ class FPS:
         Space:
             O(k).
         """
+        if isinstance(other, (FPS, list, int)) and (self._lo or getattr(other, "_lo", 0)):
+            return self._window_sum(other, -1)
         parts = self._parts(other)
         if parts is None:
             return NotImplemented
@@ -4312,6 +4508,8 @@ class FPS:
         Space:
             O(k).
         """
+        if isinstance(other, (FPS, list, int)) and (self._lo or getattr(other, "_lo", 0)):
+            return self._window_sum(other, -1, reflected=True)
         parts = self._parts(other)
         if parts is None:
             return NotImplemented
@@ -4330,11 +4528,11 @@ class FPS:
         Space:
             O(deg).
         """
-        return self._from_coeffs(fps_neg(self._coeffs), self._deg)
+        return self._with_coeffs(fps_neg(self._coeffs), self._deg, self._lo)
 
     def _scale(self, scale):
         coeffs = [value * scale % MOD for value in self._coeffs] if scale else []
-        return self._from_coeffs(coeffs, self._deg)
+        return self._with_coeffs(coeffs, self._deg, self._lo)
 
     def __mul__(self, other):
         """Return self times a series, coefficient list, or integer at their common precision.
@@ -4350,6 +4548,9 @@ class FPS:
         """
         if isinstance(other, int):
             return self._scale(other % MOD)
+        if isinstance(other, (FPS, list)) and (self._lo or getattr(other, "_lo", 0)):
+            precision = min(self._deg, other._deg) if isinstance(other, FPS) else self._deg
+            return self.mul_window(other, 0, precision)
         parts = self._parts(other)
         if parts is None:
             return NotImplemented
@@ -4371,6 +4572,8 @@ class FPS:
         Space:
             O(deg + 1).
         """
+        if self._lo or getattr(other, "_lo", 0):
+            return self.mul_window(other, 0, deg)
         parts = self._parts(other, deg)
         if parts is None:
             raise TypeError("FPS multiplication requires a series, coefficient list, or integer")
@@ -4397,6 +4600,21 @@ class FPS:
             result = fps_div(numerator, denominator, deg)
         return FPS._from_coeffs(result, deg)
 
+    def _window_quotient(self, other, reflected):
+        precision = min(self._deg, other._deg) if isinstance(other, FPS) else self._deg
+        numerator, denominator = self._window_parts(other, 0, precision)
+        if reflected:
+            numerator, denominator = denominator, numerator
+        coeffs, start = numerator
+        divisor, divisor_start = denominator
+        if precision and (divisor_start or not divisor or not divisor[0]):
+            raise ValueError("FPS division requires a nonzero denominator constant term")
+        if not coeffs:
+            return FPSWindow._from_window([], precision, start)
+        length = precision - start
+        result = self._quotient(coeffs, divisor[:length], length)
+        return FPSWindow._from_window(result._coeffs, precision, start)
+
     def __truediv__(self, other):
         """Return self divided by a series, coefficient list, or integer at their common precision.
 
@@ -4409,6 +4627,8 @@ class FPS:
         Space:
             O(k).
         """
+        if isinstance(other, (FPS, list, int)) and (self._lo or getattr(other, "_lo", 0)):
+            return self._window_quotient(other, reflected=False)
         parts = self._parts(other)
         if parts is None:
             return NotImplemented
@@ -4427,6 +4647,8 @@ class FPS:
         Space:
             O(k).
         """
+        if isinstance(other, (FPS, list, int)) and (self._lo or getattr(other, "_lo", 0)):
+            return self._window_quotient(other, reflected=True)
         parts = self._parts(other)
         if parts is None:
             return NotImplemented
@@ -4445,8 +4667,14 @@ class FPS:
         Space:
             O(deg).
         """
-        coeffs = fps_pow(self._coeffs, exponent, self._deg)
-        return self._from_coeffs(coeffs, self._deg)
+        if self._lo:
+            shift = min(self._lo * exponent, self._deg)
+            if shift == self._deg:
+                return FPSWindow._from_window([], self._deg, shift)
+            return FPSWindow._from_window(
+                fps_pow(self._coeffs, exponent, self._deg - shift), self._deg, shift,
+            )
+        return self._from_coeffs(fps_pow(self._coeffs, exponent, self._deg), self._deg)
 
     def diff(self):
         """Return the derivative with precision max(deg - 1, 0).
@@ -4460,7 +4688,11 @@ class FPS:
         Space:
             O(deg).
         """
-        return self._from_coeffs(fps_diff(self._coeffs), max(self._deg - 1, 0))
+        deg = max(self._deg - 1, 0)
+        if self._lo:
+            coeffs = [i * value % MOD for i, value in enumerate(self._coeffs, self._lo)]
+            return FPSWindow._from_window(coeffs, deg, self._lo - 1)
+        return self._from_coeffs(fps_diff(self._coeffs), deg)
 
     def integral(self):
         """Return the antiderivative with constant term zero and precision deg + 1.
@@ -4474,6 +4706,19 @@ class FPS:
         Space:
             O(N + 1).
         """
+        if self._lo:
+            if self._coeffs:
+                start = self._lo + 1
+                products = [1]
+                for denominator in range(start, start + len(self._coeffs)):
+                    products.append(products[-1] * denominator % MOD)
+                inverse = pow(products.pop(), -1, MOD)
+                for i in range(len(products) - 1, -1, -1):
+                    products[i] = self._coeffs[i] * products[i] * inverse % MOD
+                    inverse = inverse * (start + i) % MOD
+            else:
+                products = []
+            return FPSWindow._from_window(products, self._deg + 1, self._lo + 1)
         return self._from_coeffs(fps_integral(self._coeffs), self._deg + 1)
 
     def valuation(self) -> int:
@@ -4488,7 +4733,7 @@ class FPS:
         Space:
             O(1).
         """
-        for i, value in enumerate(self._coeffs):
+        for i, value in enumerate(self._coeffs, self._lo):
             if value:
                 return i
         return self._deg
@@ -4506,6 +4751,11 @@ class FPS:
         Space:
             O(deg + max(amount, 0)).
         """
+        if isinstance(self, FPSWindow):
+            start = self._lo + amount
+            return FPSWindow._from_window(
+                self._coeffs[max(-start, 0):], max(self._deg + amount, 0), max(start, 0),
+            )
         if amount <= 0:
             coeffs = self._coeffs[-amount:]
         elif self._coeffs:
@@ -4567,6 +4817,11 @@ class FPS:
         """
         if converter is None:
             converter = GeneratingFunction()
+        if self._lo:
+            converter._extend(self._lo + len(self._coeffs) - 1 if self._coeffs else -1)
+            table = converter._ifac
+            coeffs = [value * table[i] % MOD for i, value in enumerate(self._coeffs, self._lo)]
+            return FPSWindow._from_window(coeffs, self._deg, self._lo)
         return self._from_coeffs(converter.ogf_to_egf(self._coeffs), self._deg)
 
     def egf_to_ogf(self, converter=None):
@@ -4585,6 +4840,11 @@ class FPS:
         """
         if converter is None:
             converter = GeneratingFunction()
+        if self._lo:
+            converter._extend(self._lo + len(self._coeffs) - 1 if self._coeffs else -1)
+            table = converter._fac
+            coeffs = [value * table[i] % MOD for i, value in enumerate(self._coeffs, self._lo)]
+            return FPSWindow._from_window(coeffs, self._deg, self._lo)
         return self._from_coeffs(converter.egf_to_ogf(self._coeffs), self._deg)
 
     def inv(self):
@@ -4600,7 +4860,7 @@ class FPS:
             O(deg).
         """
         coeffs = self._coeffs
-        if self._deg and (not coeffs or not coeffs[0]):
+        if self._deg and (self._lo or not coeffs or not coeffs[0]):
             raise ValueError("FPS inverse requires a nonzero constant term")
         if len(coeffs) == 1:
             inverse = fps_inv(coeffs, 1)
@@ -4620,7 +4880,7 @@ class FPS:
         Space:
             O(deg).
         """
-        if self._deg and (not self._coeffs or self._coeffs[0] != 1):
+        if self._deg and (self._lo or not self._coeffs or self._coeffs[0] != 1):
             raise ValueError("FPS logarithm requires constant term 1")
         return self._from_coeffs(fps_log(self._coeffs, self._deg), self._deg)
 
@@ -4636,9 +4896,10 @@ class FPS:
         Space:
             O(deg).
         """
-        if self._coeffs and self._coeffs[0]:
+        coeffs = self._prefix(self._deg)
+        if coeffs and coeffs[0]:
             raise ValueError("FPS exponential requires constant term 0")
-        return self._from_coeffs(fps_exp(self._coeffs, self._deg), self._deg)
+        return self._from_coeffs(fps_exp(coeffs, self._deg), self._deg)
 
     def sqrt(self):
         """Return the square root with the smaller leading residue, or None if none exists.
@@ -4659,14 +4920,13 @@ class FPS:
             return self._from_coeffs([], (self._deg + 1) // 2)
         if leading & 1:
             return None
-        coeffs = self._coeffs[leading:] if leading else self._coeffs
+        index = leading - self._lo
+        coeffs = self._coeffs[index:] if index else self._coeffs
         root = fps_sqrt(coeffs, self._deg - leading)
         if root is None:
             return None
         shift = leading // 2
-        if shift:
-            root = [0] * shift + root
-        return self._from_coeffs(root, self._deg - shift)
+        return self._with_coeffs(root, self._deg - shift, shift)
 
     def compose(self, other):
         """Return self(other(x)) at the common precision of the operands.
@@ -4702,7 +4962,7 @@ class FPS:
         Space:
             O(deg log(deg + 1)).
         """
-        coeffs = self._coeffs
+        coeffs = self._prefix(self._deg)
         if coeffs and coeffs[0]:
             raise ValueError("FPS compositional inverse requires constant term 0")
         if self._deg > 1 and (len(coeffs) < 2 or not coeffs[1]):
@@ -4711,7 +4971,7 @@ class FPS:
         return self._from_coeffs(inverse, self._deg)
 
     @staticmethod
-    def newton(evaluate, y0: int, deg: int):
+    def newton(evaluate, y0: int, deg: int) -> "FPS":
         """Solve F(x, Y) = 0 with Y[0] = y0 to precision deg.
         evaluate(y) receives an FPS at the current precision k and returns
         the residual and the derivative with respect to Y as two FPS values.
@@ -4732,11 +4992,376 @@ class FPS:
             value, derivative = evaluate(FPS(coeffs, precision))
             if min(value._deg, derivative._deg) < precision:
                 raise ValueError("FPS Newton callback returned insufficient precision")
-            if not derivative._coeffs or not derivative._coeffs[0]:
+            if not derivative.coef(0):
                 raise ValueError("FPS Newton callback derivative has zero constant term")
-            return value._coeffs, derivative._coeffs
+            return value._prefix(precision), derivative._prefix(precision)
 
         return FPS._from_coeffs(fps_newton(evaluate_coeffs, y0, deg), deg)
+
+
+class FPSWindow(FPS):
+    """Represent an FPS through degree hi - 1, with degrees below lo zero
+    and coeffs[i] stored at degree lo + i.
+    """
+
+    __slots__ = ()
+
+    def __init__(self, coeffs: list[int], lo: int, hi: int):
+        """Copy coefficients starting at degree lo, stopping before hi.
+
+        Constraints:
+            0 <= lo <= hi; coefficients are in [0, 998244353).
+
+        Time:
+            O(K), where K is the number of copied coefficients.
+
+        Space:
+            O(K).
+        """
+        _check_fps_window(lo, hi, hi)
+        self._coeffs = coeffs[:hi - lo]
+        self._lo = lo
+        self._deg = hi
+
+    @staticmethod
+    def _from_window(coeffs, hi, lo) -> "FPSWindow":
+        result = object.__new__(FPSWindow)
+        result._coeffs = coeffs
+        result._lo = lo
+        result._deg = hi
+        return result
+
+    @property
+    def lo(self) -> int:
+        """Return the first stored degree; all lower coefficients are zero.
+
+        Constraints:
+            No additional constraints.
+
+        Time:
+            O(1).
+
+        Space:
+            O(1).
+        """
+        return self._lo
+
+    @property
+    def hi(self) -> int:
+        """Return the exclusive precision bound, the same as deg.
+
+        Constraints:
+            No additional constraints.
+
+        Time:
+            O(1).
+
+        Space:
+            O(1).
+        """
+        return self._deg
+
+    def __repr__(self):
+        """Return a constructor expression with the stored coefficients and bounds.
+
+        Constraints:
+            No additional constraints.
+
+        Time:
+            O(K + 1) for K stored coefficients.
+
+        Space:
+            O(K + 1).
+        """
+        return f"FPSWindow({self._coeffs!r}, lo={self._lo}, hi={self._deg})"
+
+
+def _matrix_window_ntt(left, right, lo, hi, stop, origin_left, origin_right, size):
+    def transform(matrix, origin):
+        transformed = []
+        for row in matrix:
+            values = []
+            for coeffs, start in row:
+                if coeffs:
+                    shift = start - origin
+                    poly = [0] * shift + coeffs
+                    poly += [0] * (size - len(poly))
+                    _butterfly(poly)
+                    values.append(poly)
+                else:
+                    values.append(None)
+            transformed.append(values)
+        return transformed
+
+    transformed_left = transform(left, origin_left)
+    transformed_right = transformed_left if left is right else transform(right, origin_right)
+    transposed_right = list(zip(*transformed_right))
+    origin = origin_left + origin_right
+    start = max(lo, origin)
+    end = stop - origin
+    inverse = pow(size, -1, MOD)
+    result = []
+    for row in transformed_left:
+        output = []
+        for column in transposed_right:
+            pairs = [(a, b) for a, b in zip(row, column) if a is not None and b is not None]
+            if not pairs:
+                output.append(FPSWindow._from_window([], hi, start))
+                continue
+            if len(pairs) == 3:
+                (a, x), (b, y), (c, z) = pairs
+                values = [(a[i] * x[i] + b[i] * y[i] + c[i] * z[i]) % MOD for i in range(size)]
+            else:
+                a, b = pairs[0]
+                values = [a[i] * b[i] % MOD for i in range(size)]
+                for a, b in pairs[1:]:
+                    for i in range(size):
+                        values[i] = (values[i] + a[i] * b[i]) % MOD
+            _butterfly_inv(values)
+            coeffs = [values[i] * inverse % MOD for i in range(start - origin, end)]
+            output.append(FPSWindow._from_window(_trim(coeffs), hi, start))
+        result.append(output)
+    return result
+
+
+def _matrix_window_product(left, right, lo, hi):
+    def prepare(matrix):
+        prepared = []
+        for row in matrix:
+            entries = []
+            for entry in row:
+                coeffs, start = entry._segment(0, hi)
+                end = len(coeffs)
+                while end and not coeffs[end - 1]:
+                    end -= 1
+                entries.append((coeffs if end == len(coeffs) else coeffs[:end], start))
+            prepared.append(entries)
+        return prepared
+
+    a = prepare(left)
+    b = a if left is right else prepare(right)
+    nonzero_a = [part for row in a for part in row if part[0]]
+    nonzero_b = nonzero_a if a is b else [part for row in b for part in row if part[0]]
+    origin_a = min((start for _, start in nonzero_a), default=hi)
+    origin_b = min((start for _, start in nonzero_b), default=hi)
+    origin = origin_a + origin_b
+    columns = len(right[0])
+    if lo == hi or origin >= hi:
+        return [[FPSWindow._from_window([], hi, lo) for _ in range(columns)] for _ in a]
+
+    length_a = max(start + len(coeffs) - origin_a for coeffs, start in nonzero_a)
+    length_b = max(start + len(coeffs) - origin_b for coeffs, start in nonzero_b)
+    full_end = min(hi, origin + length_a + length_b - 1)
+    start = max(lo, origin)
+    if start >= full_end:
+        return [[FPSWindow._from_window([], hi, lo) for _ in range(columns)] for _ in a]
+    size = _window_ntt_size(length_a, length_b, start - origin, full_end - origin)
+    transposed = list(zip(*b))
+    pairs = 0
+    separate_work = 0
+    for row in a:
+        for column in transposed:
+            for (x, start_x), (y, start_y) in zip(row, column):
+                if min(len(x), len(y)) > 60:
+                    offset = start_x + start_y
+                    width = min(hi, offset + len(x) + len(y) - 1) - max(lo, offset)
+                    if width > 0:
+                        pairs += 1
+                        length = _window_ntt_size(len(x), len(y), max(0, lo - offset), min(hi - offset, len(x) + len(y) - 1))
+                        separate_work += min(3 * length * length.bit_length(), width * min(len(x), len(y)))
+    transforms = len(nonzero_a) + (len(nonzero_b) if a is not b else 0) + len(a) * columns
+    if (pairs and size <= 1 << 23
+            and separate_work >= (transforms + pairs // 4) * size * size.bit_length()):
+        return _matrix_window_ntt(a, b, lo, hi, full_end, origin_a, origin_b, size)
+
+    result = []
+    for row in a:
+        output = []
+        for column in transposed:
+            terms = []
+            for x, y in zip(row, column):
+                term, offset = _fps_product_window(x, y, lo, hi)
+                if term:
+                    terms.append((term, offset))
+            start = min((offset for _, offset in terms), default=lo)
+            end = max((offset + len(term) for term, offset in terms), default=start)
+            coeffs = [0] * (end - start)
+            for term, offset in terms:
+                for i, value in enumerate(term, offset - start):
+                    coeffs[i] += value
+            output.append(FPSWindow._from_window(_trim([value % MOD for value in coeffs]), hi, start))
+        result.append(output)
+    return result
+
+
+class FPSMatrix:
+    """Store a nonempty rectangular matrix of FPS values at a common precision."""
+
+    __slots__ = ("_rows", "_deg")
+
+    def __init__(self, rows: Sequence[Sequence[FPS | list[int] | int]], deg: int = -1):
+        """Copy FPS entries, coefficient lists, or integer constants at precision deg.
+        Lists and integers represent polynomials with zero coefficients above their stored length.
+        By default use the least FPS precision, or the longest polynomial length without FPS entries.
+
+        Constraints:
+            rows is a nonempty rectangular sequence with at least one column.
+            List coefficients are in [0, 998244353).
+            deg is -1 or nonnegative and at most the precision of any FPS entry.
+
+        Time:
+            O(R C + S) for R rows, C columns, and S stored coefficients.
+
+        Space:
+            O(R C + S).
+        """
+        if deg == -1:
+            deg = min(
+                (entry.deg for row in rows for entry in row if isinstance(entry, FPS)),
+                default=-1,
+            )
+            if deg == -1:
+                deg = max(1 if isinstance(entry, int) else len(entry) for row in rows for entry in row)
+        self._rows = []
+        for row in rows:
+            entries = []
+            for entry in row:
+                if isinstance(entry, FPS):
+                    entries.append(entry.truncate(deg))
+                elif isinstance(entry, int):
+                    entries.append(FPS([entry % MOD], deg))
+                else:
+                    entries.append(FPS(entry, deg))
+            self._rows.append(entries)
+        self._deg = deg
+
+    @staticmethod
+    def _from_rows(rows, deg) -> "FPSMatrix":
+        result = object.__new__(FPSMatrix)
+        result._rows = rows
+        result._deg = deg
+        return result
+
+    @property
+    def deg(self) -> int:
+        """Return the exclusive precision bound of all entries.
+
+        Constraints:
+            No additional constraints.
+
+        Time:
+            O(1).
+
+        Space:
+            O(1).
+        """
+        return self._deg
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """Return the numbers of rows and columns.
+
+        Constraints:
+            No additional constraints.
+
+        Time:
+            O(1).
+
+        Space:
+            O(1).
+        """
+        return len(self._rows), len(self._rows[0])
+
+    def __getitem__(self, index: tuple[int, int]) -> FPS:
+        """Return the FPS at the pair (row, column); coefficient edits affect the matrix.
+
+        Constraints:
+            Indices are zero-based and within the matrix dimensions.
+
+        Time:
+            O(1).
+
+        Space:
+            O(1).
+        """
+        i, j = index
+        return self._rows[i][j]
+
+    def coef(self, n: int) -> list[list[int]]:
+        """Return the matrix of coefficients of x**n.
+
+        Constraints:
+            0 <= n < deg; raises IndexError otherwise.
+
+        Time:
+            O(R C) for R rows and C columns.
+
+        Space:
+            O(R C).
+        """
+        return [[entry.coef(n) for entry in row] for row in self._rows]
+
+    def copy(self) -> "FPSMatrix":
+        """Return an independent copy of the matrix.
+
+        Constraints:
+            No additional constraints.
+
+        Time:
+            O(R C + S) for R rows, C columns, and S stored coefficients.
+
+        Space:
+            O(R C + S).
+        """
+        return FPSMatrix(self._rows)
+
+    def window(self, lo: int, hi: int) -> "FPSMatrix":
+        """Project each entry to degrees [lo, hi) at precision hi.
+
+        Constraints:
+            0 <= lo <= hi <= deg.
+
+        Time:
+            O(R C + S) for R rows, C columns, and S copied coefficients.
+
+        Space:
+            O(R C + S).
+        """
+        return self._from_rows([[entry.window(lo, hi) for entry in row] for row in self._rows], hi)
+
+    def __matmul__(self, other: "FPSMatrix") -> "FPSMatrix":
+        """Return the matrix product at the common precision of both matrices.
+
+        Constraints:
+            other is an FPSMatrix and the inner dimensions agree.
+
+        Time:
+            See matmul_window.
+
+        Space:
+            See matmul_window.
+        """
+        if not isinstance(other, FPSMatrix):
+            return NotImplemented
+        return self.matmul_window(other, 0, min(self._deg, other._deg))
+
+    def matmul_window(self, other: "FPSMatrix", lo: int, hi: int) -> "FPSMatrix":
+        """Return the matrix product projected to degrees [lo, hi) in each entry.
+
+        Constraints:
+            other is an FPSMatrix with a matching inner dimension K.
+            0 <= lo <= hi <= the common precision; NTT lengths are at most 2^23.
+
+        Time:
+            O(R K C hi log(hi + 1) + R K C), for an R x K by K x C product.
+
+        Space:
+            O((R K + K C + R C) (hi + 1)) including the result.
+        """
+        if self.shape[1] != other.shape[0]:
+            raise ValueError("FPSMatrix inner dimensions must agree")
+        _check_fps_window(lo, hi, min(self._deg, other._deg))
+        return self._from_rows(_matrix_window_product(self._rows, other._rows, lo, hi), hi)
 
 
 class BostanMori:
