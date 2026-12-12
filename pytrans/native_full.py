@@ -217,6 +217,11 @@ class NativeCppGenerator(CppGenerator):
         if not isinstance(sep,str) or not isinstance(end,str):
             return super().print_statement(node)
         parts = []
+        def has_effect(arg):
+            return any(isinstance(child, (ast.Call, ast.NamedExpr)) or (
+                isinstance(child, ast.Subscript) and self.analyzer.infer_or_unknown(child.value, self.context.env).kind == 'class'
+            ) for child in ast.walk(arg))
+        last_effect = max((i for i, arg in enumerate(node.args) if has_effect(arg)), default=-1)
         for index, arg in enumerate(node.args):
             if index:
                 parts.append(cpp_string(sep))
@@ -226,7 +231,7 @@ class NativeCppGenerator(CppGenerator):
                 value = f'({value} ? "True" : "False")'
             elif kind in {'list','deque','set','map','default_map','tuple'}:
                 value = f'py_string({value})'
-            if any(isinstance(child,ast.Call) for child in ast.walk(arg)):
+            if index <= last_effect and not isinstance(arg, ast.Constant):
                 temporary = self.context.temporary('print_value')
                 self.emit(f'auto {temporary} = {value};')
                 value = temporary
@@ -340,9 +345,13 @@ class NativeCppGenerator(CppGenerator):
         alias = isinstance(node.target.elts[1], ast.Name) and item_type.kind in {'list', 'deque', 'set', 'map', 'default_map', 'class'} and isinstance(call.args[0], (ast.Name, ast.Attribute))
         if alias:
             name = node.target.elts[1].id
-            self.context.reference_expressions[name] = f'{source}[{offset}]'
+            last = self.context.temporary('last_index')
+            self.emit(f'size_t {last} = 0;')
+            self.context.reference_expressions[name] = f'{source}[{last}]'
         self.emit(f'for (size_t {offset} = 0; {offset} < {source}.size(); ++{offset}) {{')
         self.indent += 1
+        if alias:
+            self.emit(f'{last} = {offset};')
         index = f'({start} + static_cast<long long>({offset}))' if fixed else f'({self.integer_cpp}({start}) + static_cast<long long>({offset}))'
         self.assign_target(node.target.elts[0], index)
         if not alias:
@@ -371,9 +380,15 @@ class NativeCppGenerator(CppGenerator):
         if len(expressions) == 2:
             expressions.append('1LL')
         start, stop, step = [self.context.temporary('range_' + kind) for kind in ('start', 'stop', 'step')]
-        for name, expression in zip((start, stop, step), expressions):
-            self.emit(f'long long {name} = static_cast<long long>({expression});')
-        if arguments[2] in {(1, 1), (-1, -1)}:
+        unit_step = arguments[2] in {(1, 1), (-1, -1)}
+        if len(node.iter.args) == 1:
+            start = '0'
+        else:
+            self.emit(f'const long long {start} = static_cast<long long>({expressions[0]});')
+        self.emit(f'const long long {stop} = static_cast<long long>({expressions[1]});')
+        if not unit_step or len(node.iter.args) == 3 and not isinstance(node.iter.args[2], ast.Constant):
+            self.emit(f'const long long {step} = static_cast<long long>({expressions[2]});')
+        if unit_step:
             variable = self.context.temporary('range')
             positive = arguments[2] == (1, 1)
             self.emit(f'for (long long {variable} = {start}; {variable} {"<" if positive else ">"} {stop}; {"++" if positive else "--"}{variable}) {{')
@@ -551,6 +566,14 @@ class NativeCppGenerator(CppGenerator):
         body = replace_identifiers(body, originals)
         identifiers = set(re.findall(r'\b\w+\b', mask_cpp(body)))
         renames = {}
+        for name, function in self.analyzer.functions.items():
+            original = getattr(function, '_py_original_name', None)
+            if (original and original.isascii() and sanitize_name(original) == original
+                    and original not in identifiers and original not in source_names
+                    and original not in {'main', 'std', 'cout', 'cin', 'Int', 'i64'}
+                    and not original.startswith(('py_', '__'))):
+                identifiers.add(original)
+                renames[name] = original
         for name in sorted(identifiers):
             match = re.fullmatch(r'__py_rebound_(.+)_(\d+)', name)
             if match:

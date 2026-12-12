@@ -463,6 +463,7 @@ def hoist_local_functions(tree: ast.Module, source: str, filename: str) -> None:
             ]
             child.args.args[0:0] = captured
             child._py_captures = tuple(captures[original_name])
+            child._py_original_name = original_name
             child.name = names[original_name]
             hoisted.append(child)
     tree.body.extend(hoisted)
@@ -590,6 +591,7 @@ class Analyzer:
         self.input_aliases: set[str] = {"input"}
         self.read_aliases: set[str] = set()
         self._inspect_module()
+        self._bind_keyword_calls()
         self._infer_class_types()
         self._infer_function_types()
         self._infer_class_types()
@@ -615,6 +617,42 @@ class Analyzer:
 
     def imported_origin(self, name: str) -> tuple[str, str] | None:
         return self.from_import_origins.get(name)
+
+    def _bind_keyword_calls(self) -> None:
+        for call in ast.walk(self.tree):
+            if not isinstance(call, ast.Call) or not call.keywords or not isinstance(call.func, ast.Name):
+                continue
+            function = self.functions.get(call.func.id)
+            if function is None:
+                continue
+            signature = function.args
+            parameters = signature.posonlyargs + signature.args
+            positions = {arg.arg: i for i, arg in enumerate(parameters) if i >= len(signature.posonlyargs)}
+            if len(call.args) > len(parameters) or any(isinstance(arg, ast.Starred) for arg in call.args):
+                self.fail("invalid positional arguments with keywords", call)
+            supplied = dict(enumerate(call.args))
+            for keyword in call.keywords:
+                index = positions.get(keyword.arg)
+                if index is None or index in supplied:
+                    self.fail(f"unknown or duplicate keyword: {keyword.arg}", keyword)
+                supplied[index] = keyword.value
+            first_default = len(parameters) - len(signature.defaults)
+            if any(i not in supplied for i in range(first_default)):
+                self.fail("missing required function argument", call)
+            # Type inference uses parameter order. Evaluation uses the original call order.
+            call._py_argument_order = tuple(supplied)
+            call.args = []
+            for i in range(max(supplied) + 1):
+                if i in supplied:
+                    call.args.append(supplied[i])
+                else:
+                    default = signature.defaults[i - first_default]
+                    try:
+                        ast.literal_eval(default)
+                    except (ValueError, TypeError):
+                        self.fail("skipping a nonliteral default is not supported", call)
+                    call.args.append(copy_module.deepcopy(default))
+            call.keywords = []
 
     def _inspect_module(self) -> None:
         for node in self.tree.body:
@@ -1016,7 +1054,12 @@ class Analyzer:
                     visit(statement.orelse)
 
         visit(statements)
-        for statement in ast.walk(ast.Module(body=statements, type_ignores=[])):
+        tree = ast.Module(body=statements, type_ignores=[])
+        scoped = {child for clause in ast.walk(tree) if isinstance(clause, ast.comprehension)
+                  for child in ast.walk(clause.target)}
+        for statement in ast.walk(tree):
+            if statement in scoped:
+                continue
             if isinstance(statement, ast.NamedExpr) and isinstance(statement.target, ast.Name):
                 result.add(statement.target.id)
             elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1604,6 +1647,18 @@ class Analyzer:
             self.fail("incompatible return types", node)
             return current
 
+    def _bind_callback_parameters(self, name: str, expected: Type, env: dict[str, Type], call: ast.Call) -> bool:
+        params = self.parameter_types[name]
+        captures = self.hoisted_captures[name]
+        changed = False
+        for capture in captures:
+            changed |= self._merge_parameter(params, capture, env.get(capture, UNKNOWN), call)
+        signature = self.functions[name].args
+        arguments = (signature.posonlyargs + signature.args)[len(captures):]
+        for argument, value_type in zip(arguments, function_parameters(expected)):
+            changed |= self._merge_parameter(params, argument.arg, value_type, call)
+        return changed
+
     def _infer_function_types(self) -> None:
         for name, node in self.functions.items():
             params: dict[str, Type] = {}
@@ -1646,7 +1701,6 @@ class Analyzer:
                 fixed.update(captured)
                 changed |= self._infer_parameter_usage(node.body, params, local_env)
                 fixed.difference_update(captured)
-                fixed.difference_update(captured)
                 for child in ast.walk(node):
                     if not isinstance(child, ast.Call) or not isinstance(child.func, ast.Name):
                         continue
@@ -1658,6 +1712,8 @@ class Analyzer:
                     target_args = list(self.functions[callee].args.posonlyargs) + list(self.functions[callee].args.args)
                     for argument, target_arg in zip(arguments, target_args):
                         argument_type = self.infer_or_unknown(argument, call_envs.get(id(child), local_env))
+                        if target_arg.arg in self.hoisted_captures[callee] and not is_concrete_type(argument_type):
+                            argument_type = local_env.get(target_arg.arg, argument_type)
                         if (
                             callee in self.hoisted_captures
                             and argument_type.kind != "unknown"
@@ -1670,19 +1726,10 @@ class Analyzer:
                             changed |= self._merge_parameter(target_params, target_arg.arg, argument_type, child)
                         if isinstance(argument, ast.Name) and argument.id in self.functions:
                             expected = target_params.get(target_arg.arg, UNKNOWN)
-                            callback_params = self.parameter_types[argument.id]
                             if expected.kind == "function":
-                                for callback_argument, expected_type in zip(
-                                    list(self.functions[argument.id].args.posonlyargs)
-                                    + list(self.functions[argument.id].args.args),
-                                    function_parameters(expected),
-                                ):
-                                    changed |= self._merge_parameter(
-                                        callback_params,
-                                        callback_argument.arg,
-                                        expected_type,
-                                        child,
-                                    )
+                                changed |= self._bind_callback_parameters(
+                                    argument.id, expected, call_envs.get(id(child), local_env), child
+                                )
                                 callback_result = function_result(expected)
                                 if callback_result.kind != "unknown":
                                     changed |= self._merge_return_type(argument.id, callback_result, child)
@@ -1748,18 +1795,9 @@ class Analyzer:
                         if isinstance(argument, ast.Name) and argument.id in self.functions:
                             expected = target_params.get(target_arg.arg, UNKNOWN)
                             if expected.kind == "function":
-                                callback_params = self.parameter_types[argument.id]
-                                for callback_argument, expected_type in zip(
-                                    list(self.functions[argument.id].args.posonlyargs)
-                                    + list(self.functions[argument.id].args.args),
-                                    function_parameters(expected),
-                                ):
-                                    changed |= self._merge_parameter(
-                                        callback_params,
-                                        callback_argument.arg,
-                                        expected_type,
-                                        child,
-                                    )
+                                changed |= self._bind_callback_parameters(
+                                    argument.id, expected, call_envs.get(id(child), local_env), child
+                                )
             if not changed:
                 break
 
@@ -1785,13 +1823,12 @@ class Analyzer:
                         "append", "appendleft", "add", "clear", "sort", "reverse", "rotate", "extend", "pop", "popleft"
                     }:
                         mutable.add(child.func.value.id)
-                if isinstance(child, ast.Assign):
-                    for target in child.targets:
-                        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id in parameter_names:
-                            mutable.add(target.value.id)
-                if isinstance(child, ast.AugAssign) and isinstance(child.target, ast.Subscript) and isinstance(child.target.value, ast.Name):
-                    if child.target.value.id in parameter_names:
-                        mutable.add(child.target.value.id)
+                if isinstance(child, ast.Subscript) and isinstance(child.ctx, ast.Store):
+                    base = child.value
+                    while isinstance(base, ast.Subscript):
+                        base = base.value
+                    if isinstance(base, ast.Name) and base.id in parameter_names:
+                        mutable.add(base.id)
             self.mutable_parameters[name] = mutable
 
         changed = True
@@ -2267,7 +2304,10 @@ class Analyzer:
                     current.update(merge_environments(left, right))
                 elif isinstance(statement, ast.For):
                     record_calls(statement.iter, current)
-                    item_type = element_type(self.infer_or_unknown(statement.iter, current))
+                    if self.permutation_source(statement.iter) is not None:
+                        item_type = element_type(self.iter_type(statement.iter, current))
+                    else:
+                        item_type = element_type(self.infer_or_unknown(statement.iter, current))
                     bind_target(statement.target, item_type, current)
                     body_env = visit_statements(statement.body, dict(current))
                     else_env = visit_statements(statement.orelse, dict(body_env))
@@ -2467,7 +2507,21 @@ class Analyzer:
             return
         env[name] = Type(current.kind, (merge_type(current.args[0], item),))
 
+    def permutation_source(self, node: ast.AST) -> ast.expr | None:
+        if not isinstance(node, ast.Call) or len(node.args) != 1 or node.keywords:
+            return None
+        if isinstance(node.func, ast.Name) and self.imported_origin(node.func.id) == ("itertools", "permutations"):
+            return node.args[0]
+        if (isinstance(node.func, ast.Attribute) and node.func.attr == "permutations"
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "itertools"
+                and "itertools" in self.imports):
+            return node.args[0]
+        return None
+
     def iter_type(self, node: ast.AST, env: dict[str, Type]) -> Type:
+        pool = self.permutation_source(node)
+        if pool is not None:
+            return list_type(list_type(element_type(self.infer(pool, env))))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id == "range":
                 return RANGE
@@ -3160,7 +3214,7 @@ class CppGenerator:
         rebound_names: set[str] = set()
         rebound_targets: dict[str, list[Type]] = {}
         if class_name is None:
-            rebound_types, rebound_names, rebound_targets = self.local_rebind_info(node.body, env)
+            rebound_types, rebound_names, rebound_targets = self.local_rebind_info(node.body, env, value_types)
             rebound_names -= set(params)
             value_types.update({key: value for key, value in rebound_types.items() if key in rebound_names})
 
@@ -3272,7 +3326,8 @@ class CppGenerator:
         return "\n".join(self.lines) + "\n"
 
     def emit(self, line: str = "") -> None:
-        self.lines.append("    " * self.indent + line)
+        prefix = "    " * self.indent
+        self.lines.append(prefix + line.replace("\n", "\n" + prefix) if line else "")
 
     def fail(self, message: str, node: ast.AST | None = None) -> None:
         self.analyzer.fail(message, node)
@@ -4797,20 +4852,24 @@ T py_heappop(vector<T>& a) {
     def rebound_expression_key(self, name: str, value_type: Type) -> str:
         return f"{name}:{value_type.cpp()}"
 
+    @staticmethod
+    def is_rebind(old: Type, new: Type) -> bool:
+        if old.kind in {"unknown", "void"} or new.kind in {"unknown", "void"}:
+            return False
+        if old.kind == new.kind == "list":
+            return is_concrete_type(new) and old == list_type(new)
+        return old.kind != new.kind
+
     def local_rebind_info(
         self,
         body: list[ast.stmt],
         env: dict[str, Type],
+        value_types: dict[str, Type],
     ) -> tuple[dict[str, Type], set[str], dict[str, list[Type]]]:
         current = dict(env)
         first: dict[str, Type] = {}
         rebound: set[str] = set()
         rebound_targets: dict[str, list[Type]] = {}
-
-        def is_rebind(old: Type, new: Type) -> bool:
-            if old.kind in {"unknown", "void"} or new.kind in {"unknown", "void"}:
-                return False
-            return old.kind != new.kind
 
         def update_name(name: str, value_type: Type) -> None:
             if value_type.kind in {"unknown", "void"}:
@@ -4820,7 +4879,7 @@ T py_heappop(vector<T>& a) {
                 first[name] = value_type
                 current[name] = value_type
                 return
-            if is_rebind(old, value_type):
+            if self.is_rebind(old, value_type):
                 if name not in rebound and old.kind not in {"unknown", "void"}:
                     try:
                         first[name] = merge_type(first[name], old)
@@ -4932,10 +4991,16 @@ T py_heappop(vector<T>& a) {
         final_state = visit(body, dict(current))
         initial: dict[str, Type] = {}
         for name, value_type in first.items():
-            if name not in rebound:
-                continue
             final_type = final_state.get(name, value_type)
-            if value_type.kind == final_type.kind and value_type.kind in {"list", "deque", "set", "map", "default_map"}:
+            if name not in rebound:
+                if rebound and is_concrete_type(final_type) and name not in env:
+                    previous = value_types.get(name, UNKNOWN)
+                    if (previous.kind == "string" and final_type.kind in {"i64", "f64"}) or (
+                        previous.kind == final_type.kind == "list" and final_type.args[0].kind == "tuple"
+                    ):
+                        value_types[name] = final_type
+                continue
+            if value_type.kind == final_type.kind and not self.is_rebind(value_type, final_type) and value_type.kind in {"list", "deque", "set", "map", "default_map"}:
                 try:
                     value_type = merge_type(value_type, final_type)
                 except ValueError:
@@ -5394,6 +5459,8 @@ T py_heappop(vector<T>& a) {
             local_type = all_types[variable]
             if local_type.kind == "string" and parameter_type.kind in {"i64", "f64", "bool", "char"}:
                 initial = f"py_string({initial})"
+            if local_type.kind == "f64" and parameter_type.kind == "i64":
+                initial = f"static_cast<double>({initial})"
             self.emit(f"{local_type.cpp()} {sanitize_name(variable)} = {initial};")
         for variable, t in declared.items():
             cpp_type = f"py_local_list<{element_type(t).cpp()}>" if variable in local_lists else t.cpp()
@@ -5515,9 +5582,24 @@ T py_heappop(vector<T>& a) {
                     self.assign_target(node.target, self.expr(node.value))
             return
         if isinstance(node, ast.AugAssign):
-            target = self.target(node.target)
+            item = node.target
+            target_type = self.analyzer.infer(item, self.context.env)
+            setter = None
+            if isinstance(item, ast.Subscript) and self.analyzer.infer(item.value, self.context.env).kind == "class":
+                if (isinstance(item.slice, ast.Slice) or target_type.kind not in {"i64", "unknown"}
+                        or self.analyzer.infer(node.value, self.context.env).kind not in {"i64", "bool", "unknown"}
+                        or isinstance(node.op, ast.Div)):
+                    self.fail("class item updates require integer operands", item)
+                base = self.context.temporary("object")
+                index = self.context.temporary("key")
+                target = self.context.temporary("value")
+                self.emit(f"auto&& {base} = {self.expr(item.value)};")
+                self.emit(f"auto {index} = {self.expr(item.slice)};")
+                self.emit(f"auto {target} = {base}.py_getitem({index});")
+                setter = f"{base}.py_setitem({index}, {target});"
+            else:
+                target = self.target(item)
             value = self.value_expr(node.value)
-            target_type = self.analyzer.infer(node.target, self.context.env)
             if target_type.kind == "optional":
                 target_type = target_type.args[0]
                 target = f"(*{target})"
@@ -5525,12 +5607,16 @@ T py_heappop(vector<T>& a) {
                 temporary = self.context.temporary("extension")
                 self.emit(f"auto&& {temporary} = ({value});")
                 self.emit(f"{target}.insert({target}.end(), {temporary}.begin(), {temporary}.end());")
+            elif isinstance(node.op, ast.Pow) and target_type.kind == "i64":
+                self.emit(f"{target} = py_pow({target}, {value});")
             elif isinstance(node.op, ast.FloorDiv):
                 self.emit(f"{target} = py_floor_div({target}, {value});")
             elif isinstance(node.op, ast.Mod):
                 self.emit(f"{target} = py_mod({target}, {value});")
             else:
                 self.emit(f"{target} {self.operator(node.op)}= {value};")
+            if setter:
+                self.emit(setter)
             return
         if isinstance(node, ast.If):
             branch_bindings = {
@@ -5702,9 +5788,7 @@ T py_heappop(vector<T>& a) {
             return False
         value_type = self.analyzer.infer(node.value, self.context.env)
         current_type = self.context.env.get(name, UNKNOWN)
-        if value_type.kind in {"unknown", "void"} or current_type.kind in {"unknown", "void"}:
-            return False
-        if value_type.kind == current_type.kind:
+        if not self.is_rebind(current_type, value_type):
             return False
         value = self.value_expr(node.value)
         variable = self.context.rebound_expressions.get(self.rebound_expression_key(name, value_type))
@@ -5868,6 +5952,11 @@ T py_heappop(vector<T>& a) {
             ):
                 item = f"py_string({self.expr(node.value.left.elts[0])})"
                 value = f"py_repeat(vector<string>{{{item}}}, {self.expr(node.value.right)})"
+            if (target_types == [list_type(F64)] and value_type == list_type(I64)
+                    and isinstance(node.value, ast.BinOp) and isinstance(node.value.op, ast.Mult)
+                    and isinstance(node.value.left, ast.List) and len(node.value.left.elts) == 1):
+                item = self.expr(node.value.left.elts[0])
+                value = f"py_repeat(vector<double>{{static_cast<double>({item})}}, {self.expr(node.value.right)})"
             if (
                 len(target_types) == 1
                 and target_types[0] == list_type(STRING)
@@ -5973,8 +6062,72 @@ T py_heappop(vector<T>& a) {
         self.fail("unsupported assignment target", node)
         return ""
 
+    def zip_sources(self, iterator: ast.AST, target: ast.AST) -> list[str] | None:
+        if not (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)
+                and iterator.func.id == "zip" and iterator.args and not iterator.keywords
+                and "zip" not in self.analyzer.functions and "zip" not in self.context.env
+                and isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == len(iterator.args)
+                and all(isinstance(child, ast.Name) for child in target.elts)):
+            return None
+        sources = []
+        for arg in iterator.args:
+            if not isinstance(arg, ast.Name) or arg.id in self.context.reference_expressions:
+                return None
+            t = self.analyzer.infer(arg, self.context.env)
+            if t.kind not in {"list", "deque", "string"} or element_type(t).kind not in {"i64", "bool", "f64", "char", "string"}:
+                return None
+            sources.append(self.expr(arg))
+        return sources
+
+    def zip_header(self, sources: list[str], index: str) -> str:
+        condition = " && ".join(f"{index} < {source}.size()" for source in sources)
+        return f"for (size_t {index} = 0; {condition}; ++{index}) {{"
+
+    def permutation_for(self, node: ast.For, pool: ast.expr) -> None:
+        source_type = self.analyzer.infer(pool, self.context.env)
+        if not isinstance(node.target, ast.Name) or source_type.kind not in {"list", "deque", "string"}:
+            self.fail("permutations needs one sequence and a single loop variable", node)
+        source = self.context.temporary("pool")
+        order = self.context.temporary("order")
+        pos = self.context.temporary("pos")
+        target = self.target(node.target)
+        storage = "string" if source_type.kind == "string" else "auto"
+        self.emit(f"const {storage} {source} = {self.expr(pool)};")
+        self.emit(f"vector<size_t> {order}({source}.size());")
+        self.emit(f"std::iota({order}.begin(), {order}.end(), size_t(0));")
+        self.emit("do {")
+        self.indent += 1
+        self.emit(f"{target}.resize({order}.size());")
+        self.emit(f"for (size_t {pos} = 0; {pos} < {order}.size(); ++{pos})")
+        self.emit(f"    {target}[{pos}] = {source}[{order}[{pos}]];")
+        for child in node.body:
+            self.statement(child)
+        self.indent -= 1
+        self.emit(f"}} while (std::next_permutation({order}.begin(), {order}.end()));")
+
     def for_statement(self, node: ast.For) -> None:
         iterator = node.iter
+        pool = self.analyzer.permutation_source(iterator)
+        if pool is not None:
+            self.permutation_for(node, pool)
+            return
+        sources = self.zip_sources(iterator, node.target)
+        if sources:
+            inputs = {arg.id for arg in iterator.args}
+            if any(isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+                   and child.id in inputs for child in ast.walk(node)):
+                sources = None
+        if sources:
+            index = self.context.temporary("index")
+            self.emit(self.zip_header(sources, index))
+            self.indent += 1
+            for child, source in zip(node.target.elts, sources):
+                self.assign_target(child, f"{source}[{index}]")
+            for child in node.body:
+                self.statement(child)
+            self.indent -= 1
+            self.emit("}")
+            return
         if (
             isinstance(iterator, ast.Call)
             and isinstance(iterator.func, ast.Name)
@@ -6303,6 +6456,8 @@ T py_heappop(vector<T>& a) {
                 self.fail("named expressions must assign to a name", node)
             return f"({sanitize_name(node.target.id)} = {self.expr(node.value)})"
         if isinstance(node, ast.Name):
+            if self.context is not None and node.id in self.context.reference_expressions:
+                return self.context.reference_expressions[node.id]
             if node.id == "True":
                 return "true"
             if node.id == "False":
@@ -6322,8 +6477,6 @@ T py_heappop(vector<T>& a) {
                 return "(*this)"
             if node.id == "cls" and self.context.class_name is not None:
                 return sanitize_name(self.context.class_name)
-            if self.context is not None and node.id in self.context.reference_expressions:
-                return self.context.reference_expressions[node.id]
             if node.id in self.analyzer.hoisted_captures and (self.context is None or node.id not in self.context.env):
                 function = self.analyzer.functions[node.id]
                 captured = set(self.analyzer.hoisted_captures[node.id])
@@ -6453,6 +6606,8 @@ T py_heappop(vector<T>& a) {
                 if isinstance(op, (ast.In, ast.NotIn)) and right_type.kind == "optional":
                     right = f"(*{right})"
                     right_type = right_type.args[0]
+                if isinstance(op, (ast.In, ast.NotIn)) and isinstance(right_node, ast.Constant) and right_type.kind == "string":
+                    right = f"string({right})"
                 if isinstance(op, ast.In):
                     if right_type.kind == "class":
                         pieces.append(f"{right}.{self.method_cpp_name('__contains__')}({left})")
@@ -6481,8 +6636,14 @@ T py_heappop(vector<T>& a) {
                     pieces.append(f"({comparison_left} {self.operator(op)} {comparison_right})")
                 left = right
                 left_type = right_type
-            return "(" + " && ".join(pieces) + ")"
+            return pieces[0] if len(pieces) == 1 else "(" + " && ".join(pieces) + ")"
         if isinstance(node, ast.IfExp):
+            if isinstance(node.body, ast.Tuple) and isinstance(node.orelse, ast.Tuple) and len(node.body.elts) != len(node.orelse.elts):
+                result = self.analyzer.infer(node, self.context.env)
+                if result.kind == "list":
+                    left, right = (result.cpp() + "{" + ", ".join(self.expr(x) for x in branch.elts) + "}"
+                                   for branch in (node.body, node.orelse))
+                    return f"(py_truth({self.expr(node.test)}) ? {left} : {right})"
             body = self.expr(node.body)
             orelse = self.expr(node.orelse)
             result_type = self.analyzer.infer(node, self.context.env)
@@ -6663,7 +6824,18 @@ T py_heappop(vector<T>& a) {
         if name != "sum" and result_item.kind not in {"i64", "f64", "bool", "char", "string", "bytes"}:
             return None
         parts = [f"([&]() -> {result_type.cpp()} {{"]
-        if is_range:
+        sources = self.zip_sources(iterator, clause.target)
+        if sources:
+            index = self.context.temporary("index")
+            # Capture the outer sequences before any generator variable can shadow them.
+            shadowed = {sanitize_name(name) for name in targets}
+            for i, source in enumerate(sources):
+                if source in shadowed:
+                    alias = self.context.temporary("source")
+                    parts.append(f"    auto&& {alias} = {source};")
+                    sources[i] = alias
+            header = self.zip_header(sources, index)
+        elif is_range:
             if not 1 <= len(iterator.args) <= 3 or iterator.keywords:
                 return None
             arguments = [self.expr(arg) for arg in iterator.args]
@@ -6698,7 +6870,10 @@ T py_heappop(vector<T>& a) {
 
         def bind(target: ast.AST, t: Type, expression: str) -> None:
             if isinstance(target, ast.Name):
-                variable = self.context.temporary("reduce_item")
+                variable = sanitize_name(target.id)
+                if (variable.startswith("__py_") or variable in {"i64", "Int", "size_t", "std", "py_input"}
+                        or sum(sanitize_name(name) == variable for name in targets) > 1):
+                    variable = self.context.temporary("reduce_item")
                 self.context.reference_expressions[target.id] = variable
                 parts.append(f"        {t.cpp()} {variable} = {expression};")
             else:
@@ -6706,7 +6881,11 @@ T py_heappop(vector<T>& a) {
                     bind(child, child_type, f"std::get<{position}>({expression})")
 
         try:
-            bind(clause.target, item_type, item)
+            if sources:
+                for child, t, source in zip(clause.target.elts, item_type.args, sources):
+                    bind(child, t, f"{source}[{index}]")
+            else:
+                bind(clause.target, item_type, item)
             for condition in clause.ifs:
                 parts.append(f"        if (!py_truth({self.expr(condition)})) continue;")
             expression = self.expr(generator.elt)
@@ -6745,6 +6924,8 @@ T py_heappop(vector<T>& a) {
         result = self.context.temporary("comprehension")
         parts = ["([&]() {", f"    {result_type.cpp()} {result};"]
         self.context.env = dict(original_env)
+        original_references = self.context.reference_expressions
+        self.context.reference_expressions = dict(original_references)
         if (
             result_type.kind == "list"
             and len(node.generators) == 1
@@ -6769,11 +6950,12 @@ T py_heappop(vector<T>& a) {
             if source_type.kind == "optional":
                 source_type = source_type.args[0]
                 source = f"(*{source})"
-            self.analyzer._bind_comprehension_target(
-                generator.target,
-                element_type(source_type),
-                self.context.env,
-            )
+            def bind_target() -> None:
+                self.analyzer._bind_comprehension_target(generator.target, element_type(source_type), self.context.env)
+                for child in ast.walk(generator.target):
+                    if isinstance(child, ast.Name):
+                        self.context.reference_expressions[child.id] = sanitize_name(child.id)
+
             if (
                 isinstance(generator.iter, ast.Call)
                 and isinstance(generator.iter.func, ast.Name)
@@ -6791,6 +6973,7 @@ T py_heappop(vector<T>& a) {
                     start, stop, step = self.expr(args[0]), self.expr(args[1]), self.expr(args[2])
                 else:
                     self.fail("range expects one to three arguments", generator.iter)
+                bind_target()
                 start_name = self.context.temporary("range_start")
                 stop_name = self.context.temporary("range_stop")
                 step_name = self.context.temporary("range_step")
@@ -6814,6 +6997,7 @@ T py_heappop(vector<T>& a) {
                 )
                 item = self.context.temporary("item")
                 parts.append(f"{prefix}for (const auto& {item} : {iterable}) {{")
+                bind_target()
                 parts.extend(self.comprehension_bindings(generator.target, item, prefix + "    "))
             for condition in generator.ifs:
                 parts.append(f"{prefix}    if (!py_truth({self.expr(condition)})) continue;")
@@ -6834,6 +7018,7 @@ T py_heappop(vector<T>& a) {
             emit_level(0)
         finally:
             self.context.env = original_env
+            self.context.reference_expressions = original_references
         parts.append(f"    return {result};")
         parts.append("}())")
         return "\n".join(parts)
@@ -6912,25 +7097,36 @@ T py_heappop(vector<T>& a) {
         return value
 
     def user_function_call(self, name: str, node: ast.Call) -> str:
-        if node.keywords:
-            self.fail("keyword arguments for user functions are not supported", node)
         function = self.analyzer.functions[name]
         target_arguments = list(function.args.posonlyargs) + list(function.args.args)
         mutable = self.analyzer.mutable_parameters.get(name, set())
-        arguments: list[str] = []
-        temporaries: list[tuple[str, str]] = []
-        for argument, target in zip(node.args, target_arguments):
-            expression = self.call_argument(argument, self.analyzer.parameter_types[name].get(target.arg))
-            if target.arg in mutable and not isinstance(argument, (ast.Name, ast.Attribute, ast.Subscript)):
+        arguments = [""] * len(node.args)
+        temporaries = []
+        order = getattr(node, "_py_argument_order", None)
+        sequence = order if order is not None else range(len(node.args))
+        if len(node.args) > len(target_arguments):
+            self.fail("too many function arguments", node)
+        needs_order = order is not None and any(not isinstance(node.args[i], (ast.Name, ast.Constant)) for i in order)
+        for i in sequence:
+            argument, target = node.args[i], target_arguments[i]
+            expected = self.analyzer.parameter_types[name][target.arg]
+            expression = self.call_argument(argument, expected)
+            needs_local = target.arg in mutable and not isinstance(argument, (ast.Name, ast.Attribute, ast.Subscript))
+            if needs_local or (needs_order and not isinstance(argument, ast.Constant)):
                 temporary = self.context.temporary("call_arg")
-                temporaries.append((temporary, expression))
-                arguments.append(temporary)
+                storage = "auto&&" if expected.kind in {"list", "deque", "set", "map", "default_map", "class"} else expected.cpp()
+                temporaries.append(f"{storage} {temporary} = ({expression});")
+                arguments[i] = temporary
             else:
-                arguments.append(expression)
+                arguments[i] = expression
+        for i, expression in enumerate(arguments):
+            if not expression:
+                expected = self.analyzer.parameter_types[name][target_arguments[i].arg]
+                arguments[i] = self.default_argument_expression(expected, node.args[i])
         call = f"{sanitize_name(name)}({', '.join(arguments)})"
         if not temporaries:
             return call
-        declarations = " ".join(f"auto {temporary} = ({expression});" for temporary, expression in temporaries)
+        declarations = " ".join(temporaries)
         if self.analyzer.return_types.get(name, UNKNOWN).kind == "void":
             return f"([&]() {{ {declarations} {call}; }}())"
         return f"([&]() {{ {declarations} return {call}; }}())"
@@ -7149,8 +7345,13 @@ T py_heappop(vector<T>& a) {
                     return reduction
             if name == "sum":
                 source = self.expr(node.args[0])
-                item_type = element_type(self.analyzer.infer(node.args[0], self.context.env))
+                source_type = self.analyzer.infer(node.args[0], self.context.env)
+                item_type = element_type(source_type)
                 initial = self.expr(node.args[1]) if len(node.args) == 2 else ("0.0" if item_type.kind == "f64" else "i64(0)")
+                if source_type.kind == "tuple":
+                    values = self.context.temporary("values")
+                    result = self.analyzer.infer(node, self.context.env).cpp()
+                    return f"std::apply([&](const auto&... {values}) {{ return ({result}({initial}) + ... + {values}); }}, {source})"
                 if isinstance(node.args[0], (ast.Name, ast.Attribute)):
                     return f"accumulate({source}.begin(), {source}.end(), {initial})"
                 temporary = self.context.temporary("sum")

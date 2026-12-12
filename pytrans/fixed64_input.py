@@ -102,6 +102,7 @@ class Fixed64InputMixin:
         return isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=='map' and len(node.args)==2 and not node.keywords and isinstance(node.args[0],ast.Name) and node.args[0].id=='int' and not {'map','int'}&set(parameters) and not {'map','int'}&self.input_global_writes and not {'map','int'}&self.analyzer.functions.keys() and self.plain_integer_input_split(node.args[1],parameters)
 
     def integer_line_mapper(self,node):
+        if hasattr(node, '_py_argument_order'):return None
         if self.input_reflection:return None
         if self.direct_integer_map(node) and self.integer_analysis().builtin('map') and self.integer_analysis().builtin('int'):
             return '[](i64 input_value) { return input_value; }'
