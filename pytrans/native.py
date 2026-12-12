@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import json
 
-from .translator import CPP_KEYWORDS, TranspileError, allocate_range_name
+from .translator import CPP_KEYWORDS, TranspileError, allocate_temporary
 
 
 BUILTINS = {"input", "int", "str", "bool", "range", "print", "map", "len", "abs"}
@@ -370,7 +370,7 @@ class NativeEmitter:
             expression = self._expr(arg, initialized)
             literal = self._literal_int(arg)
             if literal is None and not (isinstance(arg, ast.Name) and arg.id not in modified):
-                name = allocate_range_name(target, purpose, self.source_names, self.used_names)
+                name = allocate_temporary(target.strip("_") or "index", purpose, self.source_names, self.used_names)
                 self._line(f"const {self.int_type} {name} = {expression};")
                 expression = name
             bounds.append(expression)
@@ -382,7 +382,7 @@ class NativeEmitter:
             self.headers.add("stdexcept")
             self._line(f'if ({stride} == 0) throw runtime_error("range step cannot be zero");')
         local = id(node) in self.local_targets
-        counter = target if local else allocate_range_name(target, "roop", self.source_names, self.used_names)
+        counter = target if local else allocate_temporary(target.strip("_") or "index", "roop", self.source_names, self.used_names)
         test = f"{counter} < {upper}" if step_value is not None and step_value > 0 else f"{counter} > {upper}" if step_value is not None else f"({stride} > 0 ? {counter} < {upper} : {counter} > {upper})"
         increment = f"++{counter}" if step_value == 1 else f"--{counter}" if step_value == -1 else f"{counter} += {stride}"
         if step_value not in {1, -1}:

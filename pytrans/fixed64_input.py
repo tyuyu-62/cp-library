@@ -116,7 +116,7 @@ class Fixed64InputMixin:
             values[name]=value
         bindings={}
         for name,value in values.items():
-            temporary=self.context.temporary('input_argument')
+            temporary=self.temporary(name, 'arg')
             self.emit(f'const i64 {temporary} = {self.expr(value)};')
             bindings[name]=temporary
         def render(value):
@@ -135,7 +135,7 @@ class Fixed64InputMixin:
         if self.direct_integer_map(value):return False
         mapper=self.integer_line_mapper(value)
         if mapper is None:return False
-        temporary=self.context.temporary('input_values')
+        temporary=self.temporary(target, 'values')
         self.emit(f'auto {temporary} = {self.input_line}.read_i64_fixed_line_map<{len(target.elts)}>({mapper});')
         for index,child in enumerate(target.elts):self.assign_unpack_target(child,f'{temporary}[{index}]',I64)
         return True
@@ -145,7 +145,7 @@ class Fixed64InputMixin:
         if len(node.targets)!=1 or not isinstance(node.targets[0],(ast.Tuple,ast.List)) or not isinstance(node.value,ast.Name):return False
         target=node.targets[0];kind=self.analyzer.infer(node.value,self.context.env)
         if kind.kind!='list' or kind.args[0].kind!='i64' or not self.input_scalar_targets(target.elts,node.value.id):return False
-        temporary=self.context.temporary('unpack_source')
+        temporary=self.temporary(node.value, 'source')
         self.emit(f'const auto& {temporary} = {self.expr(node.value)};')
         self.emit(f'if ({temporary}.size() != {len(target.elts)}) throw runtime_error("wrong number of values to unpack");')
         for index,child in enumerate(target.elts):self.assign_unpack_target(child,f'{temporary}[{index}]',I64)
@@ -176,9 +176,9 @@ class Fixed64InputMixin:
         mapper=self.integer_line_mapper(value)
         if mapper is None:return super().emit_starred_unpack(target,value)
         reuse=self.reusable_input_rest(star.id,target)
-        rest=self.expr(star) if reuse else self.context.temporary('input_rest')
+        rest=self.expr(star) if reuse else self.temporary(star, 'rest')
         if not reuse:self.emit(f'vector<i64> {rest};')
-        edges=self.context.temporary('input_edges')
+        edges=self.temporary(target, 'edges')
         self.emit(f'auto {edges} = {self.input_line}.read_i64_star_line<{index},{suffix}>({rest}, {mapper});')
         for position,child in enumerate(target.elts[:index]):self.assign_unpack_target(child,f'{edges}[{position}]',I64)
         if not reuse:self.assign_unpack_target(star,f'std::move({rest})',list_type(I64))

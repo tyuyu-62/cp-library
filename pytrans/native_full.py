@@ -254,7 +254,7 @@ class NativeCppGenerator(CppGenerator):
             elif kind in {'list','deque','set','map','default_map','tuple'}:
                 value = f'py_string({value})'
             if index <= last_effect and not isinstance(arg, ast.Constant):
-                temporary = self.context.temporary('print_value')
+                temporary = self.temporary(arg, 'print_value')
                 self.emit(f'auto {temporary} = {value};')
                 value = temporary
             parts.append(value)
@@ -356,20 +356,20 @@ class NativeCppGenerator(CppGenerator):
         length = analysis.length(call.args[0])
         if length is None or analysis.kind(call.args[0]) not in {'list', 'deque', 'string', 'bytes'}:
             return False
-        source = self.context.temporary('enumerate_source')
+        source = self.temporary(call.args[0], 'source')
         self.emit(f'auto&& {source} = ({self.expr(call.args[0])});')
         start_node = call.args[1] if len(call.args) == 2 else ast.Constant(value=0)
         start_bounds = analysis.expression(start_node)
         index_bounds = (start_bounds[0], start_bounds[1] + max(0, length[1] - 1)) if fits(start_bounds) else None
         fixed = fits(index_bounds)
-        start = self.context.temporary('enumerate_start')
+        start = self.temporary(node.target.elts[0], 'start')
         self.emit(f'{"long long" if fixed else "i64"} {start} = {self.expr(start_node)};')
-        offset = self.context.temporary('offset')
+        offset = self.temporary(node.target.elts[0], 'offset')
         item_type = element_type(self.analyzer.infer(call.args[0], self.context.env))
         alias = isinstance(node.target.elts[1], ast.Name) and item_type.kind in {'list', 'deque', 'set', 'map', 'default_map', 'class'} and isinstance(call.args[0], (ast.Name, ast.Attribute))
         if alias:
             name = node.target.elts[1].id
-            last = self.context.temporary('last_index')
+            last = self.temporary(node.target.elts[0], 'last_index')
             self.emit(f'size_t {last} = 0;')
             self.context.reference_expressions[name] = f'{source}[{last}]'
         self.emit(f'for (size_t {offset} = 0; {offset} < {source}.size(); ++{offset}) {{')
@@ -563,7 +563,7 @@ class NativeCppGenerator(CppGenerator):
             return super().emit_starred_unpack(target, value)
         index = stars[0]
         suffix = len(target.elts) - index - 1
-        temporary = self.context.temporary('unpacked')
+        temporary = self.temporary(target, 'values')
         self.emit(f'auto {temporary} = {self.expr(value)};')
         self.emit(f'if ({temporary}.size() < {len(target.elts) - 1}) throw runtime_error("not enough values to unpack");')
         for position, child in enumerate(target.elts[:index]):
@@ -574,10 +574,7 @@ class NativeCppGenerator(CppGenerator):
         return True
 
     def finish_body(self, body):
-        source_names = {node.id for node in ast.walk(self.tree) if isinstance(node, ast.Name)}
-        source_names.update(node.arg for node in ast.walk(self.tree) if isinstance(node, ast.arg))
-        source_names.update(node.attr for node in ast.walk(self.tree) if isinstance(node, ast.Attribute))
-        source_names.update(node.name for node in ast.walk(self.tree) if isinstance(node, (ast.FunctionDef, ast.ClassDef)))
+        source_names = self.source_names
         excluded = set(self.analyzer.global_types) | set(self.analyzer.functions) | set(self.analyzer.classes)
         masked = mask_cpp(body)
         originals = {}
@@ -601,17 +598,6 @@ class NativeCppGenerator(CppGenerator):
                     and not original.startswith(('py_', '__'))):
                 identifiers.add(original)
                 renames[name] = original
-        for name in sorted(identifiers):
-            match = re.fullmatch(r'__py_rebound_(.+)_(\d+)', name)
-            if match:
-                base, number = match.groups()
-                base = originals.get(base, base)
-                candidate = f'{base}_{number}'
-                while candidate in identifiers:
-                    number = str(int(number)+1)
-                    candidate = f'{base}_{number}'
-                identifiers.add(candidate)
-                renames[name] = candidate
         body = replace_identifiers(body, renames)
         for token, cpp in self.cpp_libraries.items():
             body = body.replace(token, cpp)

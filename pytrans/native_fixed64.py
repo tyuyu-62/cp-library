@@ -70,7 +70,7 @@ class Fixed64CppGenerator(Fixed64InputMixin, NativeCppGenerator):
     def emit_unpack_read(self, target, value):
         if self.emit_input_unpack(target,value):return True
         if isinstance(value,ast.Call) and isinstance(value.func,ast.Name) and value.func.id=='map' and len(value.args)==2 and not value.keywords and isinstance(value.args[0],ast.Name) and value.args[0].id=='int' and self.is_input_split(value.args[1]) and not value.args[1].args and not value.args[1].keywords and self.integer_analysis().builtin('map') and self.integer_analysis().builtin('int'):
-            temporary=self.context.temporary('values')
+            temporary=self.temporary(target, 'values')
             self.emit(f'auto {temporary} = {self.input_line}.read_i64_fixed_line<{len(target.elts)}>();')
             for index,child in enumerate(target.elts):self.assign_target(child,f'{temporary}[{index}]')
             return True
@@ -137,7 +137,7 @@ class Fixed64CppGenerator(Fixed64InputMixin, NativeCppGenerator):
             return self.fixed_range_for(node,bounds)
         expressions=[self.expr(arg) for arg in node.iter.args]
         if len(expressions)==1:expressions.insert(0,'0LL')
-        start,stop=[self.context.temporary('bounded_'+kind) for kind in ('start','stop')]
+        start,stop=[self.range_name(node.target, 'bounded_'+kind) for kind in ('start','stop')]
         self.emit(f'const i64 {start}={expressions[0]}, {stop}={expressions[1]};')
         positive=len(expressions)<3 or isinstance(node.iter.args[2],ast.Constant) and node.iter.args[2].value==1
         lower=f'static_cast<__int128>({start})' if positive else f'(static_cast<__int128>({stop})+1)'
