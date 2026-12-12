@@ -396,6 +396,8 @@ class NativeCppGenerator(CppGenerator):
         self.fixed_range_for(node, arguments)
 
     def fixed_range_for(self, node, arguments):
+        if node in self.direct_ranges:
+            return self.direct_range_for(node)
         if not isinstance(node.target, ast.Name):
             return super().range_for(node)
         expressions = [self.expr(arg) for arg in node.iter.args]

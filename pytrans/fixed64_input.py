@@ -136,7 +136,7 @@ class Fixed64InputMixin:
         mapper=self.integer_line_mapper(value)
         if mapper is None:return False
         temporary=self.context.temporary('input_values')
-        self.emit(f'auto {temporary} = py_input.read_i64_fixed_line_map<{len(target.elts)}>({mapper});')
+        self.emit(f'auto {temporary} = {self.input_line}.read_i64_fixed_line_map<{len(target.elts)}>({mapper});')
         for index,child in enumerate(target.elts):self.assign_unpack_target(child,f'{temporary}[{index}]',I64)
         return True
 
@@ -179,7 +179,7 @@ class Fixed64InputMixin:
         rest=self.expr(star) if reuse else self.context.temporary('input_rest')
         if not reuse:self.emit(f'vector<i64> {rest};')
         edges=self.context.temporary('input_edges')
-        self.emit(f'auto {edges} = py_input.read_i64_star_line<{index},{suffix}>({rest}, {mapper});')
+        self.emit(f'auto {edges} = {self.input_line}.read_i64_star_line<{index},{suffix}>({rest}, {mapper});')
         for position,child in enumerate(target.elts[:index]):self.assign_unpack_target(child,f'{edges}[{position}]',I64)
         if not reuse:self.assign_unpack_target(star,f'std::move({rest})',list_type(I64))
         for position,child in enumerate(target.elts[index+1:]):self.assign_unpack_target(child,f'{edges}[{index+position}]',I64)

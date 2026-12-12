@@ -71,7 +71,7 @@ class Fixed64CppGenerator(Fixed64InputMixin, NativeCppGenerator):
         if self.emit_input_unpack(target,value):return True
         if isinstance(value,ast.Call) and isinstance(value.func,ast.Name) and value.func.id=='map' and len(value.args)==2 and not value.keywords and isinstance(value.args[0],ast.Name) and value.args[0].id=='int' and self.is_input_split(value.args[1]) and not value.args[1].args and not value.args[1].keywords and self.integer_analysis().builtin('map') and self.integer_analysis().builtin('int'):
             temporary=self.context.temporary('values')
-            self.emit(f'auto {temporary} = py_input.read_i64_fixed_line<{len(target.elts)}>();')
+            self.emit(f'auto {temporary} = {self.input_line}.read_i64_fixed_line<{len(target.elts)}>();')
             for index,child in enumerate(target.elts):self.assign_target(child,f'{temporary}[{index}]')
             return True
         return super().emit_unpack_read(target,value)

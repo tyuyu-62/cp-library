@@ -100,6 +100,10 @@ public:
     friend std::ostream& operator<<(std::ostream& out, const Int& value) { return out << value.str(); }
     friend std::istream& operator>>(std::istream& in, Int& value) { std::string token; if (in >> token) value = parse(token); return in; }
     friend bool operator==(const Int& a, const Int& b) { return !a.big_ && !b.big_ ? a.small_ == b.small_ : a.big_value() == b.big_value(); }
+    friend bool operator<(const Int& a, const Int& b) {
+        if (!a.big_ && !b.big_) return a.small_ < b.small_;
+        return a.big_value() < b.big_value();
+    }
     friend std::strong_ordering operator<=>(const Int& a, const Int& b) {
         if (!a.big_ && !b.big_) return a.small_ <=> b.small_;
         Big left = a.big_value(), right = b.big_value(); return left < right ? std::strong_ordering::less : left > right ? std::strong_ordering::greater : std::strong_ordering::equal;

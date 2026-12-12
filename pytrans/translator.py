@@ -57,6 +57,8 @@ class Type:
             return f"deque<{self.args[0].cpp()}>"
         if self.kind == "set":
             return f"set<{self.args[0].cpp()}>"
+        if self.kind == "variant":
+            return "variant<" + ", ".join(arg.cpp() for arg in self.args) + ">"
         if self.kind == "tuple":
             return "tuple<" + ", ".join(arg.cpp() for arg in self.args) + ">"
         if self.kind == "reference":
@@ -520,6 +522,119 @@ def flatten_with_blocks(tree: ast.Module) -> None:
     FlattenWith().visit(tree)
 
 
+def negative_integer_literal(node: ast.AST) -> bool:
+    return (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, int)
+            and node.operand.value > 0)
+
+
+def stdin_isatty(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Call) and not node.args and not node.keywords
+            and isinstance(node.func, ast.Attribute) and node.func.attr == "isatty"
+            and isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "stdin"
+            and isinstance(node.func.value.value, ast.Name) and node.func.value.value.id == "sys")
+
+
+def specialize_command_handlers(tree: ast.Module) -> None:
+    """Lower paired *args handlers that dispatch on a literal command and unpack its payload."""
+    tty_flags = {s.targets[0].id for s in tree.body if isinstance(s, ast.Assign) and len(s.targets) == 1
+                 and isinstance(s.targets[0], ast.Name) and stdin_isatty(s.value)}
+    if not tty_flags:
+        return
+    for gate in list(tree.body):
+        if not isinstance(gate, ast.If) or not isinstance(gate.test, ast.Name) or gate.test.id not in tty_flags:
+            continue
+        if sum(isinstance(n, ast.Name) and n.id == gate.test.id and isinstance(n.ctx, ast.Store)
+               for n in ast.walk(tree)) != 1:
+            continue
+        left, right = ([s for s in block if isinstance(s, ast.FunctionDef)] for block in (gate.body, gate.orelse))
+        if len(left) != 1 or len(right) != 1 or left[0].name != right[0].name:
+            continue
+        pair = [left[0], right[0]]
+        if any(f.args.vararg is None or f.args.args or f.args.posonlyargs or f.args.kwonlyargs or f.args.kwarg
+               or f.decorator_list for f in pair):
+            continue
+        name = pair[0].name
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name) and n.func.id == name]
+        if not calls or any(not c.args or c.keywords or not isinstance(c.args[0], ast.Constant)
+                            or not isinstance(c.args[0].value, str) or any(isinstance(a, ast.Starred) for a in c.args)
+                            for c in calls):
+            continue
+        handlers = []
+        for f in pair:
+            body = f.body
+            packed = f.args.vararg.arg
+            echo = (isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Call)
+                    and isinstance(body[0].value.func, ast.Name) and body[0].value.func.id == "print"
+                    and len(body[0].value.args) == 1 and isinstance(body[0].value.args[0], ast.Starred)
+                    and isinstance(body[0].value.args[0].value, ast.Name) and body[0].value.args[0].value.id == packed)
+            if echo:
+                body = body[1:]
+            if len(body) < 2:
+                break
+            unpack, branch = body[:2]
+            if not (isinstance(unpack, ast.Assign) and isinstance(unpack.value, ast.Name) and unpack.value.id == packed
+                    and len(unpack.targets) == 1 and isinstance(unpack.targets[0], ast.Tuple)
+                    and len(unpack.targets[0].elts) == 2 and isinstance(branch, ast.If)):
+                break
+            tag, tail = unpack.targets[0].elts
+            test = branch.test
+            if not (isinstance(tag, ast.Name) and isinstance(tail, ast.Starred) and isinstance(tail.value, ast.Name)
+                    and isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == tag.id
+                    and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+                    and isinstance(test.comparators[0], ast.Constant)):
+                break
+            handlers.append((echo, tag.id, tail.value.id, test.comparators[0].value, branch, body[2:]))
+        if len(handlers) != 2:
+            continue
+        taken = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        taken.update(n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef)))
+        variants = {}
+        generated = []
+        for call in calls:
+            key = (call.args[0].value, len(call.args))
+            if key not in variants:
+                fn = copy_module.deepcopy(pair[0])
+                fn.name = f"{name}_{len(call.args)}"
+                while fn.name in taken:
+                    fn.name += "_"
+                taken.add(fn.name)
+                variants[key] = fn.name
+                prefix = fn.args.vararg.arg
+                while any(f"{prefix}_{i}" in taken for i in range(len(call.args))):
+                    prefix += "_"
+                params = [f"{prefix}_{i}" for i in range(len(call.args))]
+                fn.args.vararg = None
+                fn.args.args = [ast.arg(arg=x) for x in params]
+                args = [ast.Name(id=x, ctx=ast.Load()) for x in params]
+                bodies = []
+                for original, (echo, tag, rest, literal, branch, following) in zip(pair, handlers):
+                    statements = []
+                    if echo:
+                        printed = copy_module.deepcopy(original.body[0])
+                        printed.value.args = copy_module.deepcopy(args)
+                        statements.append(printed)
+                    selected = branch.body if key[0] == literal else branch.orelse
+                    for stmt in copy_module.deepcopy(selected + following):
+                        for child in ast.walk(stmt):
+                            if isinstance(child, ast.Name) and child.id == tag and isinstance(child.ctx, ast.Load):
+                                child.id = params[0]
+                        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Name) and stmt.value.id == rest:
+                            stmt.value = ast.Tuple(elts=copy_module.deepcopy(args[1:]), ctx=ast.Load())
+                        statements.append(stmt)
+                        if isinstance(stmt, ast.Return):
+                            break
+                    bodies.append(statements or [ast.Pass()])
+                fn.body = [ast.If(test=copy_module.deepcopy(gate.test), body=bodies[0], orelse=bodies[1])]
+                generated.append(ast.fix_missing_locations(fn))
+            call.func.id = variants[key]
+        gate._py_command_gate = True
+        gate.body.remove(pair[0])
+        gate.orelse.remove(pair[1])
+        tree.body.extend(generated)
+
+
 class Analyzer:
     allowed_imports = {
         "sys",
@@ -591,12 +706,14 @@ class Analyzer:
         self.mutable_parameters: dict[str, set[str]] = {}
         self.input_aliases: set[str] = {"input"}
         self.read_aliases: set[str] = set()
+        specialize_command_handlers(tree)
         self._inspect_module()
         self._bind_keyword_calls()
         self._infer_class_types()
         self._infer_function_types()
         self._refine_captured_maps()
         self._infer_class_types()
+        self._refine_tuple_tables()
         for node in self.tree.body:
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 self._record_global_assignment(node)
@@ -657,6 +774,21 @@ class Analyzer:
             call.keywords = []
 
     def _inspect_module(self) -> None:
+        # Resolve type-only aliases before treating module assignments as executable statements.
+        for stmt in list(self.tree.body):
+            if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Subscript) and isinstance(stmt.value.value, ast.Name)
+                    and stmt.value.value.id == "tuple" and is_concrete_type(type_from_annotation(stmt.value))):
+                continue
+            name = stmt.targets[0].id
+            uses = [n for n in ast.walk(self.tree) if isinstance(n, ast.Name) and n.id == name and n is not stmt.targets[0]]
+            annotations = [(n, "returns" if isinstance(n, ast.FunctionDef) else "annotation")
+                           for n in ast.walk(self.tree) if isinstance(n, (ast.FunctionDef, ast.arg, ast.AnnAssign))]
+            if uses and set(uses) <= {getattr(n, key) for n, key in annotations}:
+                for n, key in annotations:
+                    if getattr(n, key) in uses:
+                        setattr(n, key, copy_module.deepcopy(stmt.value))
+                self.tree.body.remove(stmt)
         for node in self.tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if isinstance(node, ast.AsyncFunctionDef):
@@ -706,6 +838,10 @@ class Analyzer:
                     self.from_import_origins[imported_name] = (module, alias.name)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 self._record_global_assignment(node)
+            elif isinstance(node, ast.If) and getattr(node, "_py_command_gate", False):
+                for statement in node.body + node.orelse:
+                    if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                        self._record_global_assignment(statement)
             elif isinstance(node, ast.If) and self.is_main_condition(node.test):
                 continue
             elif isinstance(node, (ast.For, ast.While, ast.If, ast.AugAssign, ast.Pass, ast.Expr, ast.Return, ast.Break, ast.Continue, ast.Assert, ast.Delete)):
@@ -1665,6 +1801,50 @@ class Analyzer:
         except ValueError:
             self.fail("incompatible return types", node)
             return current
+
+    def _refine_tuple_tables(self) -> None:
+        for name, attrs in self.class_attributes.items():
+            methods = self.class_methods(name)
+            if "__init__" not in methods:
+                continue
+            params = self.method_parameter_types[name]["__init__"]
+            callbacks = {}
+            for stmt in methods["__init__"].body:
+                if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.value, ast.Name)):
+                    continue
+                field = stmt.targets[0]
+                signature = params.get(stmt.value.id, UNKNOWN)
+                if (isinstance(field, ast.Attribute) and isinstance(field.value, ast.Name) and field.value.id == "self"
+                        and signature.kind == "function" and function_result(signature).kind == "tuple"):
+                    callbacks[field.attr] = signature
+            if not callbacks:
+                continue
+            tables = {key: [] for key, t in attrs.items() if t.kind == "list" and t.args[0].kind == "optional"}
+            for method in methods.values():
+                for stmt in ast.walk(method):
+                    if not isinstance(stmt, ast.Assign):
+                        continue
+                    for target in stmt.targets:
+                        if not (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Attribute)
+                                and isinstance(target.value.value, ast.Name) and target.value.value.id == "self"
+                                and target.value.attr in tables):
+                            continue
+                        field = target.value.attr
+                        call = stmt.value
+                        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                                and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"
+                                and call.func.attr in callbacks):
+                            tables[field].append(call.func.attr)
+                        else:
+                            del tables[field]
+            for field, writers in tables.items():
+                if not writers:
+                    continue
+                types = tuple(dict.fromkeys(function_result(callbacks[w]) for w in writers))
+                for writer in writers:
+                    attrs[writer] = callbacks[writer]
+                item = types[0] if len(types) == 1 else Type("variant", types)
+                attrs[field] = list_type(optional_type(item))
 
     def _refine_tuple_callback(self, name: str, actual: tuple[Type, ...]) -> bool:
         # Indexing alone suggests a list. Prefer a consistent tuple signature from the calls.
@@ -2761,6 +2941,13 @@ class Analyzer:
                 if base.kind not in {"list", "string", "bytes"}:
                     return UNKNOWN
                 return base
+            if base.kind == "variant" and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
+                index = node.slice.value
+                if all(0 <= index < len(t.args) for t in base.args):
+                    types = {t.args[index] for t in base.args}
+                    if len(types) == 1:
+                        return next(iter(types))
+                self.fail("tuple alternatives have no common field at this index", node)
             if base.kind == "tuple" and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
                 index = node.slice.value
                 if 0 <= index < len(base.args):
@@ -2795,7 +2982,7 @@ class Analyzer:
                 return STRING if left.kind == "string" or right.kind == "string" else BYTES
             if isinstance(node.op, ast.Mult) and (left.kind in {"list", "string"} or right.kind in {"list", "string"}):
                 return left if left.kind in {"list", "string"} else right
-            if isinstance(node.op, ast.Div):
+            if isinstance(node.op, ast.Div) or isinstance(node.op, ast.Pow) and negative_integer_literal(node.right):
                 return F64
             if isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.Pow, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)):
                 return merge_type(left, right)
@@ -2902,6 +3089,8 @@ class Analyzer:
         self.fail(f"unsupported expression: {type(node).__name__}", node)
 
     def infer_call(self, node: ast.Call, env: dict[str, Type]) -> Type:
+        if stdin_isatty(node):
+            return BOOL
         if isinstance(node.func, ast.Name):
             name = node.func.id
             if name in self.ignored_functions:
@@ -2988,6 +3177,8 @@ class Analyzer:
             if name in {"all", "any"}:
                 return BOOL
             if name == "pow":
+                if len(node.args) == 2 and negative_integer_literal(node.args[1]):
+                    return F64
                 result = UNKNOWN
                 for arg in node.args[:2]:
                     result = merge_type(result, self.infer(arg, env))
@@ -3239,6 +3430,7 @@ class FunctionContext:
     rebound_names: set[str] = field(default_factory=set)
     rebound_expressions: dict[str, str] = field(default_factory=dict)
     call_aliases: dict[str, str] = field(default_factory=dict)
+    forward_functions: set[str] = field(default_factory=set)
     generator_result: str | None = None
     return_type: Type | None = None
 
@@ -3265,10 +3457,20 @@ class CppGenerator:
         self.filename = filename
         self.tree = tree
         self.analyzer = Analyzer(tree, filename)
+        self.checks_tty = any(stdin_isatty(n) for n in ast.walk(tree))
+        self.streaming = self.checks_tty or any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "print"
+            and any(k.arg == "flush" and isinstance(k.value, ast.Constant) and k.value.value for k in n.keywords)
+            for n in ast.walk(tree)
+        )
+        self.input_line = "py_input.next_line()" if self.streaming else "py_input"
+        self.input_rest = "py_input.read_rest()" if self.streaming else "py_input"
         self.function_signatures = {
             name: self.analyzer.signature(node) for name, node in self.analyzer.functions.items()
         }
         self.optimization_planner = OptimizationPlanner(self.analyzer)
+        self.direct_ranges: dict[ast.For, bool] = {}
+        self.external_writes = {name for n in ast.walk(tree) if isinstance(n, (ast.Global, ast.Nonlocal)) for name in n.names}
         self.program_ir = self._build_program_ir()
         self.lines: list[str] = []
         self.indent = 0
@@ -3339,6 +3541,7 @@ class CppGenerator:
             if element_type(value_types.get(variable, UNKNOWN)).kind in {"i64", "f64", "char"}
         }
         declared_names = local_names - set(params) - reference_aliases - native_aliases
+        declared_names -= self.plan_direct_ranges(node.body, declared_names - rebound_names, value_types)
         locals_ir: dict[str, LocalIR] = {}
         for variable in local_names:
             variable_type = value_types.get(variable, UNKNOWN)
@@ -4483,6 +4686,32 @@ string py_format_binary(i64 value, const string& specification) {
     return result;
 }
 
+i64 py_range_sum(i64 start, i64 stop, i64 step = 1) {
+    if (step == 0) throw runtime_error("range() arg 3 must not be zero");
+    __int128 width = step;
+    __int128 distance = static_cast<__int128>(stop) - start;
+    if (step < 0) {
+        width = -width;
+        distance = -distance;
+    }
+    if (distance <= 0) return 0;
+    __int128 count = (distance - 1) / width + 1;
+    __int128 last = static_cast<__int128>(start) + (count - 1) * step;
+    __int128 pair_sum = last + start;
+    return static_cast<i64>(count % 2 == 0 ? (count / 2) * pair_sum : count * (pair_sum / 2));
+}
+
+template <class C, class T>
+T py_sum_slice(const C& values, i64 left, i64 right, T initial) {
+    i64 n = static_cast<i64>(values.size());
+    auto normalize = [&](i64 i) { return i < 0 ? max<i64>(0, i + n) : min(i, n); };
+    left = normalize(left);
+    right = normalize(right);
+    if (left >= right) return initial;
+    return accumulate(values.begin() + static_cast<size_t>(left),
+                      values.begin() + static_cast<size_t>(right), initial);
+}
+
 vector<i64> py_range(i64 start, i64 stop, i64 step = 1) {
     vector<i64> result;
     i64 count = py_range_count(start, stop, step);
@@ -4898,6 +5127,27 @@ T py_heappop(vector<T>& a) {
     return result;
 }
 '''
+        if any("variant<" in t.cpp() for attrs in self.analyzer.class_attributes.values() for t in attrs.values()):
+            runtime = "#include <variant>\n" + runtime
+        if self.checks_tty:
+            runtime = "#include <unistd.h>\n" + runtime
+        if self.streaming:
+            start = runtime.index("        char buffer[65536];")
+            end = runtime.index("    void skip()", start)
+            runtime = runtime[:start] + r"""
+    }
+    FastScanner& next_line() {
+        pos = 0;
+        if (!getline(cin, data)) throw runtime_error("unexpected end of input");
+        if (!data.empty() && data.back() == '\r') data.pop_back();
+        return *this;
+    }
+    FastScanner& read_rest() {
+        pos = 0;
+        data.assign(istreambuf_iterator<char>(cin), istreambuf_iterator<char>());
+        return *this;
+    }
+""" + runtime[end:]
         self.lines.extend(runtime.splitlines())
 
     def method_cpp_name(self, name: str) -> str:
@@ -5224,6 +5474,19 @@ T py_heappop(vector<T>& a) {
                 generator_result=generator_result,
                 return_type=self.analyzer.method_return_types[class_name][method_name],
             )
+            nested = [stmt for stmt in method.body if isinstance(stmt, ast.FunctionDef)]
+            for index, fn in enumerate(nested):
+                if not any(isinstance(n, ast.Name) and n.id == fn.name and isinstance(n.ctx, ast.Load)
+                           for earlier in nested[:index + 1] for n in ast.walk(earlier)):
+                    continue
+                args = [type_from_annotation(a.annotation) for a in fn.args.posonlyargs + fn.args.args]
+                result = type_from_annotation(fn.returns)
+                if result.kind == "unknown" or any(t.kind == "unknown" for t in args):
+                    continue
+                signature = function_type(args, result)
+                self.context.forward_functions.add(fn.name)
+                self.context.env[fn.name] = signature
+                self.emit(f"{signature.cpp()} {sanitize_name(fn.name)};")
             for statement in method.body:
                 self.statement(statement)
             if generator_result is not None:
@@ -5258,7 +5521,8 @@ T py_heappop(vector<T>& a) {
             f"{self.parameter_cpp_type(parameters[argument.arg], False)} {sanitize_name(argument.arg)}"
             for argument in arguments
         ]
-        self.emit(f"auto {sanitize_name(node.name)} = [&]({', '.join(declarations)}) {{")
+        prefix = "" if node.name in outer_context.forward_functions else "auto "
+        self.emit(f"{prefix}{sanitize_name(node.name)} = [&]({', '.join(declarations)}) {{")
         self.indent += 1
         all_types = self.analyzer.locals(node.body, local_env)
         local_names = self.analyzer.bound_names(node.body) - set(parameters)
@@ -5290,7 +5554,29 @@ T py_heappop(vector<T>& a) {
         self.emit("};")
 
     def _emit_globals(self) -> None:
+        self.main_body = []
+        captured = set()
+        for node in self.tree.body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                local = set()
+                if isinstance(node, ast.FunctionDef):
+                    local = self.analyzer.bound_names(node.body)
+                    local.update(arg.arg for arg in node.args.posonlyargs + node.args.args)
+                captured.update(n.id for n in ast.walk(node) if isinstance(n, ast.Name)
+                                and isinstance(n.ctx, ast.Load) and n.id not in local)
+                continue
+            if isinstance(node, ast.If) and self.analyzer.is_main_condition(node.test):
+                self.main_body.extend(node.body)
+            else:
+                self.main_body.append(node)
+        self.main_types = self.analyzer.locals(self.main_body, dict(self.analyzer.global_types))
+        self.module_indices = self.plan_direct_ranges(
+            self.main_body, self.analyzer.bound_names(self.main_body) - captured, self.main_types)
         for name, t in self.analyzer.global_types.items():
+            if name in self.module_indices:
+                continue
             constant = self.optimization_planner.constant_globals.get(name)
             if constant is not None:
                 value = ast.literal_eval(constant.value)
@@ -5607,17 +5893,11 @@ T py_heappop(vector<T>& a) {
         self.emit()
 
     def _emit_main(self) -> None:
-        body: list[ast.stmt] = []
-        for node in self.tree.body:
-            if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            if isinstance(node, ast.If) and self.analyzer.is_main_condition(node.test):
-                body.extend(node.body)
-            else:
-                body.append(node)
-        env = dict(self.analyzer.global_types)
-        all_types = self.analyzer.locals(body, env)
+        body = self.main_body
+        all_types = self.main_types
         declared = {key: value for key, value in all_types.items() if key not in self.analyzer.global_types}
+        for variable in self.module_indices:
+            declared.pop(variable, None)
         self.emit("int main() {")
         self.indent += 1
         for variable, t in declared.items():
@@ -6124,7 +6404,7 @@ T py_heappop(vector<T>& a) {
         if not self.is_input_split(source):
             return False
         temp = self.context.temporary("values")
-        self.emit(f"auto {temp} = py_read_vector<i64>(py_input);")
+        self.emit(f"auto {temp} = py_read_vector<i64>({self.input_line});")
         for index, child in enumerate(target.elts):
             self.assign_target(child, f"{temp}.at({index})")
         return True
@@ -6400,7 +6680,79 @@ T py_heappop(vector<T>& a) {
         self.emit("}")
         return True
 
+    def plan_direct_ranges(self, body, candidates, types):
+        """Only scope an induction variable to its loop if every use belongs to that loop."""
+        root = ast.Module(body=body, type_ignores=[])
+        parents = {child: n for n in ast.walk(root) for child in ast.iter_child_nodes(n)}
+        occurrences = {}
+        for n in parents:
+            if isinstance(n, ast.Name):
+                occurrences.setdefault(n.id, set()).add(n)
+        loops = {}
+        covered = {}
+        nested = {child for n in parents if isinstance(n, ast.FunctionDef) for child in ast.walk(n)}
+        for loop in parents:
+            if loop in nested:
+                continue
+            if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
+                    and loop.target.id in candidates and types.get(loop.target.id, UNKNOWN).kind in {"i64", "unknown"}
+                    and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name)
+                    and loop.iter.func.id == "range" and not loop.iter.keywords and 1 <= len(loop.iter.args) <= 3):
+                continue
+            target = loop.target.id
+            args = loop.iter.args
+            if len(args) == 3 and not (isinstance(args[2], ast.Constant) and args[2].value == 1):
+                continue
+            if not all(isinstance(a, ast.Name) and types.get(a.id, UNKNOWN).kind == "i64"
+                       or isinstance(a, ast.Constant) and type(a.value) is int for a in args[:2]):
+                continue
+            bounds = {a.id for a in args[:2] if isinstance(a, ast.Name)}
+            if (bounds | {target}) & self.external_writes or target in bounds:
+                continue
+            contents = {n for stmt in loop.body for n in ast.walk(stmt)}
+            if any(isinstance(n, ast.Name) and n.id in bounds | {target} and not isinstance(n.ctx, ast.Load)
+                   for n in contents):
+                continue
+            reads = occurrences[target] & contents
+            # An int counter is safe only if both bounds fit and it cannot narrow arithmetic in the body.
+            narrow = all(isinstance(parents[n], ast.Subscript) and parents[n].slice is n
+                         or isinstance(parents[n], ast.Call) and isinstance(parents[n].func, ast.Name)
+                         and parents[n].func.id == "print" for n in reads)
+            covered.setdefault(target, set()).update(reads | {loop.target})
+            loops.setdefault(target, []).append((loop, narrow))
+        scoped = set()
+        for name, uses in covered.items():
+            if occurrences[name] == uses:
+                self.direct_ranges.update(loops[name])
+                scoped.add(name)
+        return scoped
+
+    def direct_range_for(self, node):
+        args = node.iter.args[:2]
+        variable = self.target(node.target)
+        def fits_int(arg):
+            if isinstance(arg, ast.Constant):
+                return 0 <= arg.value < 2**31
+            bounds = getattr(self.context.env.get(arg.id), "bounds", None)
+            return bounds is not None and -(2**31) <= bounds[0] <= bounds[1] < 2**31
+        def bound(arg):
+            if isinstance(arg, ast.Constant) and 0 <= arg.value < 2**31:
+                return str(arg.value)
+            return self.expr(arg)
+        narrow = self.direct_ranges[node] and all(fits_int(arg) for arg in args)
+        cpp_type = "int" if narrow else self.context.env[node.target.id].cpp()
+        start = "0" if len(args) == 1 else bound(args[0])
+        stop = bound(args[-1])
+        self.emit(f"for ({cpp_type} {variable} = {start}; {variable} < {stop}; {variable}++) {{")
+        self.indent += 1
+        for child in node.body:
+            self.statement(child)
+        self.indent -= 1
+        self.emit("}")
+
     def range_for(self, node: ast.For) -> None:
+        if node in self.direct_ranges:
+            return self.direct_range_for(node)
         call = node.iter
         args = call.args
         if not 1 <= len(args) <= 3:
@@ -6792,6 +7144,8 @@ T py_heappop(vector<T>& a) {
                     return f"py_mod_wide({self.wide_integer_expr(node.left)}, {right})"
                 return f"py_mod({left}, {right})"
             if isinstance(node.op, ast.Pow):
+                if self.analyzer.infer(node, self.context.env) == F64:
+                    return f"std::pow(static_cast<double>({left}), static_cast<double>({right}))"
                 return f"py_pow({left}, {right})"
             if isinstance(node.op, ast.Mult):
                 if left_type.kind == "list" and right_type.kind == "i64":
@@ -6830,6 +7184,9 @@ T py_heappop(vector<T>& a) {
             step = self.expr(node.slice.step) if node.slice.step else "1"
             return f"py_slice({base}, {'true' if node.slice.lower else 'false'}, {lower}, {'true' if node.slice.upper else 'false'}, {upper}, {step})"
         index = self.expr(node.slice)
+        if base_type.kind == "variant" and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
+            self.analyzer.infer(node, self.context.env)
+            return f"std::visit([](const auto& row) {{ return std::get<{node.slice.value}>(row); }}, {base})"
         if base_type.kind == "tuple" and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
             return f"std::get<{node.slice.value}>({base})"
         if base_type.kind in {"map", "default_map"}:
@@ -6884,8 +7241,35 @@ T py_heappop(vector<T>& a) {
         finally:
             self.context.env = previous_env
         return (
-            f"py_input.read_i64_line_map([&](i64 {sanitize_name(target_name)}) {{ return {body}; }})"
+            f"{self.input_line}.read_i64_line_map([&](i64 {sanitize_name(target_name)}) {{ return {body}; }})"
         )
+
+    def direct_sum(self, node: ast.Call) -> str | None:
+        if len(node.args) != 1 or node.keywords:
+            return None
+        source = node.args[0]
+        def simple(bound):
+            if isinstance(bound, ast.UnaryOp) and isinstance(bound.op, (ast.USub, ast.UAdd)):
+                bound = bound.operand
+            return isinstance(bound, (ast.Name, ast.Constant)) and self.analyzer.infer(bound, self.context.env).kind == "i64"
+        if (isinstance(source, ast.Call) and isinstance(source.func, ast.Name) and source.func.id == "range"
+                and "range" not in self.context.env and "range" not in self.analyzer.functions
+                and not source.keywords and 1 <= len(source.args) <= 3 and all(map(simple, source.args))):
+            args = [self.expr(arg) for arg in source.args]
+            if len(args) == 1:
+                args.insert(0, "0")
+            return f"py_range_sum({', '.join(args)})"
+        if (isinstance(source, ast.Subscript) and isinstance(source.value, ast.Name)
+                and isinstance(source.slice, ast.Slice) and source.slice.step is None
+                and all(b is None or simple(b) for b in (source.slice.lower, source.slice.upper))):
+            t = self.analyzer.infer(source.value, self.context.env)
+            if t.kind == "list" and t.args[0].kind in {"i64", "bool", "f64"}:
+                seq = self.expr(source.value)
+                left = self.expr(source.slice.lower) if source.slice.lower else "0"
+                right = self.expr(source.slice.upper) if source.slice.upper else f"static_cast<i64>({seq}.size())"
+                initial = "0.0" if t.args[0] == F64 else "i64(0)"
+                return f"py_sum_slice({seq}, {left}, {right}, {initial})"
+        return None
 
     def generator_reduction(self, name: str, node: ast.Call) -> str | None:
         if node.keywords or len(node.args) not in ({1, 2} if name == "sum" else {1}):
@@ -7267,7 +7651,10 @@ T py_heappop(vector<T>& a) {
         value = self.expr(node)
         actual = self.analyzer.infer(node, self.context.env)
         if actual.kind == "optional" and (expected is None or expected.kind != "optional"):
-            return f"(*{value})"
+            actual = actual.args[0]
+            value = f"(*{value})"
+        if actual.kind == "variant" and expected in actual.args:
+            return f"std::get<{expected.cpp()}>({value})"
         return value
 
     def user_function_call(self, name: str, node: ast.Call) -> str:
@@ -7306,6 +7693,8 @@ T py_heappop(vector<T>& a) {
         return f"([&]() {{ {declarations} return {call}; }}())"
 
     def call(self, node: ast.Call) -> str:
+        if stdin_isatty(node):
+            return "(::isatty(STDIN_FILENO) != 0)"
         if any(isinstance(argument, ast.Starred) for argument in node.args):
             return self.expanded_starred_call(node)
         if isinstance(node.func, ast.Name):
@@ -7363,16 +7752,16 @@ T py_heappop(vector<T>& a) {
             if name in self.analyzer.input_aliases:
                 if node.args or node.keywords:
                     self.fail("input arguments are not supported", node)
-                return "py_input.line()"
+                return f"{self.input_line}.line()"
             if name in self.analyzer.read_aliases:
                 if node.args or node.keywords:
                     self.fail("read alias arguments are not supported", node)
-                return "py_input.remaining()"
+                return f"{self.input_rest}.remaining()"
             if name == "int":
                 if not 1 <= len(node.args) <= 2:
                     self.fail("int expects one or two arguments", node)
                 if self.is_input_call(node.args[0]):
-                    return "py_input.read<i64>()"
+                    return f"{self.input_line}.read<i64>()"
                 if len(node.args) == 2:
                     return f"py_int_base({self.expr(node.args[0])}, {self.expr(node.args[1])})"
                 return f"py_int({self.expr(node.args[0])})"
@@ -7518,6 +7907,9 @@ T py_heappop(vector<T>& a) {
                 if reduction is not None:
                     return reduction
             if name == "sum":
+                direct = self.direct_sum(node)
+                if direct is not None:
+                    return direct
                 source = self.expr(node.args[0])
                 source_type = self.analyzer.infer(node.args[0], self.context.env)
                 item_type = element_type(source_type)
@@ -7537,6 +7929,8 @@ T py_heappop(vector<T>& a) {
                 return f"py_{name}{suffix}({self.expr(node.args[0])})"
             if name == "pow":
                 if len(node.args) == 2:
+                    if self.analyzer.infer(node, self.context.env) == F64:
+                        return f"std::pow(static_cast<double>({self.value_expr(node.args[0])}), static_cast<double>({self.value_expr(node.args[1])}))"
                     return f"py_pow({self.value_expr(node.args[0])}, {self.value_expr(node.args[1])})"
                 if len(node.args) == 3:
                     return f"py_pow_mod({self.value_expr(node.args[0])}, {self.value_expr(node.args[1])}, {self.value_expr(node.args[2])})"
@@ -7703,9 +8097,9 @@ T py_heappop(vector<T>& a) {
             if node.func.attr == "setrecursionlimit" and isinstance(node.func.value, ast.Name) and node.func.value.id == "sys":
                 return "0"
             if node.func.attr == "readline" and self.analyzer._is_stdin_object(node.func.value):
-                return "py_input.line()"
+                return f"{self.input_line}.line()"
             if node.func.attr == "read" and self.analyzer._is_stdin_object(node.func.value):
-                return "py_input.remaining()"
+                return f"{self.input_rest}.remaining()"
             if isinstance(node.func.value, ast.Name) and node.func.value.id == "bytes" and node.func.attr == "maketrans":
                 if len(node.args) != 2 or node.keywords:
                     self.fail("bytes.maketrans expects two positional arguments", node)
@@ -7792,8 +8186,8 @@ T py_heappop(vector<T>& a) {
                     self.fail("split supports at most one argument", node)
                 if self.is_input_call(node.func.value):
                     if node.args:
-                        return f"py_split(py_input.line(), {self.expr(node.args[0])})"
-                    return "py_split(py_input.line())"
+                        return f"py_split({self.input_line}.line(), {self.expr(node.args[0])})"
+                    return f"py_split({self.input_line}.line())"
                 arguments = ", " + self.expr(node.args[0]) if node.args else ""
                 return f"py_split({self.expr(node.func.value)}{arguments})"
             if attr in {"strip", "lstrip", "rstrip"}:
@@ -7893,7 +8287,7 @@ T py_heappop(vector<T>& a) {
             if attr == "read" and isinstance(node.func.value, ast.Attribute):
                 if isinstance(node.func.value.value, ast.Attribute) and isinstance(node.func.value.value.value, ast.Name):
                     if node.func.value.value.value.id == "sys" and node.func.value.value.attr == "stdin":
-                        return "py_input.remaining()"
+                        return f"{self.input_rest}.remaining()"
             self.fail(f"unsupported method: {attr}", node)
         if isinstance(node.func, ast.Subscript):
             return f"{self.subscript(node.func, mutable=False)}({', '.join(self.expr(arg) for arg in node.args)})"
@@ -7906,9 +8300,9 @@ T py_heappop(vector<T>& a) {
         fn = node.args[0]
         source = node.args[1]
         if isinstance(fn, ast.Name) and fn.id == "int" and self.is_input_split(source):
-            return "py_read_vector<i64>(py_input)"
+            return f"py_read_vector<i64>({self.input_line})"
         if isinstance(fn, ast.Name) and fn.id == "int" and self.is_remaining_split(source):
-            return "py_read_remaining<i64>(py_input)"
+            return f"py_read_remaining<i64>({self.input_rest})"
         source_type = self.analyzer.infer(source, self.context.env)
         reserve_source = source_type.kind in {"list", "deque", "set", "string", "bytes"}
         if isinstance(fn, ast.Name) and fn.id in {"int", "float", "str"}:
