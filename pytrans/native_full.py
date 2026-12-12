@@ -132,6 +132,26 @@ class NativeCppGenerator(CppGenerator):
         self.replacements = self.registry.match(ast.parse(source,filename=filename))
         self.nonnegative_names = set()
         self.cpp_libraries = {}
+        self.live_functions = self.reachable_functions()
+
+    def reachable_functions(self):
+        functions = self.analyzer.functions
+        if self.replacements or any(isinstance(node, ast.Name) and node.id in {'globals', 'locals', 'vars', 'eval', 'exec'}
+                                    for node in ast.walk(self.tree)):
+            return set(functions)
+        roots = [node for node in self.tree.body if not isinstance(node, ast.FunctionDef)]
+        def references(nodes):
+            return {child.id for node in nodes for child in ast.walk(node)
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load) and child.id in functions}
+        live = references(roots)
+        if not live:
+            return set(functions)
+        pending = list(live)
+        while pending:
+            for name in references([functions[pending.pop()]]) - live:
+                live.add(name)
+                pending.append(name)
+        return live
 
     def _function_ir(self, *args, **kwargs):
         value = super()._function_ir(*args, **kwargs)
@@ -229,6 +249,8 @@ class NativeCppGenerator(CppGenerator):
             kind = self.analyzer.infer(arg,self.context.env).kind
             if kind == 'bool':
                 value = f'({value} ? "True" : "False")'
+            elif kind == 'f64':
+                value = f'py_string(static_cast<double>({value}))'
             elif kind in {'list','deque','set','map','default_map','tuple'}:
                 value = f'py_string({value})'
             if index <= last_effect and not isinstance(arg, ast.Constant):
@@ -284,10 +306,12 @@ class NativeCppGenerator(CppGenerator):
             super()._emit_class_methods(name, node)
 
     def _emit_prototype(self, name, node):
-        if ('function', name) not in self.replacements:
+        if name in self.live_functions and ('function', name) not in self.replacements:
             super()._emit_prototype(name, node)
 
     def _emit_function(self, name, node):
+        if name not in self.live_functions:
+            return
         entry = self.replacements.get(('function', name))
         if entry:
             token = f'CP_NATIVE_LIBRARY_{len(self.cpp_libraries)};'

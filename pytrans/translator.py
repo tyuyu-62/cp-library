@@ -464,6 +464,7 @@ def hoist_local_functions(tree: ast.Module, source: str, filename: str) -> None:
             child.args.args[0:0] = captured
             child._py_captures = tuple(captures[original_name])
             child._py_original_name = original_name
+            child._py_owner = outer.name
             child.name = names[original_name]
             hoisted.append(child)
     tree.body.extend(hoisted)
@@ -594,6 +595,7 @@ class Analyzer:
         self._bind_keyword_calls()
         self._infer_class_types()
         self._infer_function_types()
+        self._refine_captured_maps()
         self._infer_class_types()
         for node in self.tree.body:
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -1221,6 +1223,7 @@ class Analyzer:
         return self.method_parameter_types[class_name][method_name], self.method_return_types[class_name][method_name]
 
     def _infer_class_types(self) -> None:
+        constructor_fields: dict[tuple[str, str], str] = {}
         for class_name, class_node in self.classes.items():
             attributes = self.class_attributes[class_name]
             class_env = dict(self.global_types)
@@ -1265,6 +1268,8 @@ class Analyzer:
                             and target.value.id == "self"
                         ):
                             attributes.setdefault(target.attr, UNKNOWN)
+                            if method.name == "__init__" and isinstance(descendant.value, ast.Name):
+                                constructor_fields[class_name, descendant.value.id] = target.attr
                     if not isinstance(descendant, ast.Assign) or len(descendant.targets) != 1:
                         continue
                     target = descendant.targets[0]
@@ -1334,6 +1339,7 @@ class Analyzer:
         iterations = max(2, sum(len(self.class_methods(name)) for name in self.classes) * 2 + 1)
         for _ in range(iterations):
             changed = False
+            callback_calls: dict[tuple[str, str], set[tuple[Type, ...]]] = {}
             for class_name in self.classes:
                 for method_name, method in self.class_methods(class_name).items():
                     params = self.method_parameter_types[class_name][method_name]
@@ -1373,6 +1379,7 @@ class Analyzer:
                                     argument_types.append(UNKNOWN)
                                 else:
                                     raise
+                        callback_calls.setdefault((class_name, attribute), set()).add(tuple(argument_types))
                         callback_result = I64
                         for candidate in ast.walk(method):
                             if (
@@ -1427,7 +1434,9 @@ class Analyzer:
                                     descendant,
                                 )
                                 if isinstance(argument, ast.Name) and argument.id in params:
-                                    changed |= self._merge_parameter(params, argument.id, target_params[target_arg.arg], descendant)
+                                    expected = target_params[target_arg.arg]
+                                    if expected.kind != "optional":
+                                        changed |= self._merge_parameter(params, argument.id, expected, descendant)
                         if isinstance(descendant, (ast.Assign, ast.AnnAssign)):
                             targets = descendant.targets if isinstance(descendant, ast.Assign) else [descendant.target]
                             value = descendant.value
@@ -1552,6 +1561,16 @@ class Analyzer:
                     target_params = self.method_parameter_types[class_name]["__init__"]
                     target_args = self.method_arguments(initializer)
                     for argument, target_arg in zip(descendant.args, target_args):
+                        field = constructor_fields.get((class_name, target_arg.arg))
+                        if field and isinstance(argument, ast.Name) and argument.id in self.parameter_types:
+                            signatures = callback_calls.get((class_name, field), set())
+                            if len(signatures) == 1 and target_arg.annotation is None:
+                                actual = next(iter(signatures))
+                                if self._refine_tuple_callback(argument.id, actual):
+                                    callback = function_type(actual, self.return_types[argument.id])
+                                    self.class_attributes[class_name][field] = callback
+                                    target_params[target_arg.arg] = callback
+                                    changed = True
                         changed |= self._merge_parameter(
                             target_params,
                             target_arg.arg,
@@ -1646,6 +1665,22 @@ class Analyzer:
         except ValueError:
             self.fail("incompatible return types", node)
             return current
+
+    def _refine_tuple_callback(self, name: str, actual: tuple[Type, ...]) -> bool:
+        # Indexing alone suggests a list. Prefer a consistent tuple signature from the calls.
+        params = self.parameter_types[name]
+        if len(actual) != len(params) or self.hoisted_captures[name]:
+            return False
+        updates = {}
+        for (key, inferred), value in zip(params.items(), actual):
+            if inferred == value:
+                continue
+            if (value.kind != "tuple" or not is_concrete_type(value) or inferred != list_type(I64)
+                    or key in self.fixed_parameter_names.get(id(params), set())):
+                return False
+            updates[key] = value
+        params.update(updates)
+        return bool(updates)
 
     def _bind_callback_parameters(self, name: str, expected: Type, env: dict[str, Type], call: ast.Call) -> bool:
         params = self.parameter_types[name]
@@ -1810,6 +1845,26 @@ class Analyzer:
                     self.parameter_types[name][arg.arg] = self._fallback_parameter_type(node, arg.arg)
             if self.return_types[name].kind == "unknown":
                 self.return_types[name] = VOID
+
+    def _refine_captured_maps(self) -> None:
+        self.captured_maps = {}
+        for name, captures in self.hoisted_captures.items():
+            if not captures:
+                continue
+            node = self.functions[name]
+            params = self.parameter_types[name]
+            local = self.locals(node.body, self.function_env(node, params))
+            for key in captures:
+                value = local.get(key, UNKNOWN)
+                if value.kind in {"map", "default_map"}:
+                    slot = (node._py_owner, key)
+                    self.captured_maps[slot] = merge_type(self.captured_maps.get(slot, UNKNOWN), value)
+        for name, captures in self.hoisted_captures.items():
+            node = self.functions[name]
+            for key in captures:
+                value = self.captured_maps.get((node._py_owner, key))
+                if value is not None:
+                    self.parameter_types[name][key] = value
 
     def _infer_mutable_parameters(self) -> None:
         for name, node in self.functions.items():
@@ -2354,6 +2409,18 @@ class Analyzer:
                     self.fail(f"incompatible augmented assignment for {node.target.id}", node)
             elif isinstance(node.target, ast.Subscript):
                 self._refine_subscript_assignment(node.target, self.infer(node.target, env), env)
+                if isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                    base = node.target
+                    depth = 0
+                    while isinstance(base, ast.Subscript) and not isinstance(base.slice, ast.Slice):
+                        depth += 1
+                        base = base.value
+                    if isinstance(base, ast.Name) and env.get(base.id, UNKNOWN).kind == "list":
+                        old, new = I64, F64
+                        for _ in range(depth):
+                            old, new = list_type(old), list_type(new)
+                        if env[base.id] == old and (isinstance(node.op, ast.Div) or self.infer_or_unknown(node.value, env) == F64):
+                            env[base.id] = new
         elif isinstance(node, ast.For):
             item = element_type(self.iter_type(node.iter, env))
             self._scan_target(node.target, item, env)
@@ -2445,6 +2512,13 @@ class Analyzer:
         else:
             self.fail("unsupported assignment target", target)
 
+    def heap_record(self, argument: ast.expr, env: dict[str, Type]) -> ast.expr:
+        if isinstance(argument, ast.List):
+            types = [self.infer_or_unknown(part, env) for part in argument.elts]
+            if any(t.kind == "list" for t in types) and any(t.kind in {"i64", "f64", "string"} for t in types):
+                return ast.copy_location(ast.Tuple(elts=argument.elts, ctx=ast.Load()), argument)
+        return argument
+
     def _refine_mutation(self, node: ast.AST, env: dict[str, Type]) -> None:
         if not isinstance(node, ast.Call):
             return
@@ -2457,6 +2531,7 @@ class Analyzer:
         )
         if heap_push and len(node.args) >= 2:
             receiver, argument = node.args[:2]
+            argument = self.heap_record(argument, env)
             method = "append"
         elif isinstance(node.func, ast.Attribute) and node.args:
             receiver, argument = node.func.value, node.args[0]
@@ -3210,6 +3285,14 @@ class CppGenerator:
     ) -> FunctionIR:
         env = self.analyzer.function_env(node, params)
         value_types = self.analyzer.locals(node.body, env)
+        promoted = {key: value for key, value in value_types.items()
+                    if key not in env and self.is_float_table(value)}
+        if promoted:
+            value_types = self.analyzer.locals(node.body, {**env, **promoted})
+        if class_name is None:
+            for (owner, key), inferred in self.analyzer.captured_maps.items():
+                if name == owner and value_types.get(key, UNKNOWN).kind == inferred.kind:
+                    value_types[key] = merge_type(value_types[key], inferred)
         rebound_types: dict[str, Type] = {}
         rebound_names: set[str] = set()
         rebound_targets: dict[str, list[Type]] = {}
@@ -3364,7 +3447,19 @@ using u64 = unsigned long long;
 
 template <class K, class V>
 struct PyDict {
-    unordered_map<K, V> data;
+    struct KeyHash {
+        template<class T> size_t operator()(const T& key) const {
+            return std::hash<T>{}(key);
+        }
+        template<class... T> size_t operator()(const tuple<T...>& key) const {
+            size_t seed = sizeof...(T);
+            std::apply([&](const auto&... part) {
+                ((seed ^= (*this)(part) + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2)), ...);
+            }, key);
+            return seed;
+        }
+    };
+    unordered_map<K, V, KeyHash> data;
     vector<K> order;
 
     PyDict() = default;
@@ -3643,6 +3738,18 @@ string py_string(const string& value) { return value; }
 string py_string(const char* value) { return string(value); }
 string py_string(char value) { return string(1, value); }
 string py_string(bool value) { return value ? "True" : "False"; }
+string py_string(double value) {
+    if (isnan(value)) return "nan";
+    if (isinf(value)) return value < 0 ? "-inf" : "inf";
+    char buffer[64];
+    double magnitude = abs(value);
+    auto format = magnitude != 0 && (magnitude < 1e-4 || magnitude >= 1e16)
+        ? chars_format::scientific : chars_format::fixed;
+    auto result = to_chars(buffer, buffer + sizeof(buffer), value, format);
+    string text(buffer, result.ptr);
+    if (format == chars_format::fixed && text.find('.') == string::npos) text += ".0";
+    return text;
+}
 template <class T>
 string py_string(const T& value) {
     if constexpr (is_integral_v<T> && sizeof(T) <= sizeof(u64)) {
@@ -4856,6 +4963,8 @@ T py_heappop(vector<T>& a) {
     def is_rebind(old: Type, new: Type) -> bool:
         if old.kind in {"unknown", "void"} or new.kind in {"unknown", "void"}:
             return False
+        if (old.kind == "optional" and old.args[0] == new) or (new.kind == "optional" and new.args[0] == old):
+            return False
         if old.kind == new.kind == "list":
             return is_concrete_type(new) and old == list_type(new)
         return old.kind != new.kind
@@ -4951,7 +5060,12 @@ T py_heappop(vector<T>& a) {
                         value_type = infer_value(statement.value, current)
                     bind_target(statement.target, value_type)
                 elif isinstance(statement, ast.AugAssign) and isinstance(statement.target, ast.Name):
-                    update_name(statement.target.id, infer_value(statement.value, current))
+                    operand = infer_value(statement.value, current)
+                    old = current.get(statement.target.id, UNKNOWN)
+                    if is_numeric(old) and is_numeric(operand):
+                        current[statement.target.id] = merge_type(old, operand)
+                    else:
+                        update_name(statement.target.id, operand)
                 elif isinstance(statement, ast.Expr):
                     try:
                         self.analyzer._refine_mutation(statement.value, current)
@@ -5847,6 +5961,14 @@ T py_heappop(vector<T>& a) {
                 return
             value_type = self.analyzer.infer(node.value, self.context.env)
             if value_type.kind == "tuple" and len(value_type.args) == len(target.elts):
+                if (all(isinstance(child, ast.Name) and child.id not in self.context.rebound_names
+                        and child.id not in self.context.reference_expressions
+                        and child.id not in self.context.reference_aliases
+                        and t.kind != "reference" for child, t in zip(target.elts, value_type.args))
+                        and len({child.id for child in target.elts}) == len(target.elts)):
+                    names = ", ".join(self.target(child) for child in target.elts)
+                    self.emit(f"std::tie({names}) = {self.expr(node.value)};")
+                    return
                 temporary = self.context.temporary("unpacked")
                 self.emit(f"auto {temporary} = {self.expr(node.value)};")
                 for index, (child, child_type) in enumerate(zip(target.elts, value_type.args)):
@@ -5915,6 +6037,10 @@ T py_heappop(vector<T>& a) {
         ):
             target_type = self.analyzer.infer(node.targets[0], self.context.env)
             value = f"{target_type.cpp()}{{}}"
+        elif (len(node.targets) == 1 and isinstance(node.value, (ast.List, ast.ListComp))
+              and isinstance(node.targets[0], ast.Name)
+              and self.is_float_table(self.context.env.get(node.targets[0].id, UNKNOWN))):
+            value = self.float_table_value(node.value, self.context.env[node.targets[0].id])
         elif (
             len(node.targets) == 1
             and isinstance(node.value, ast.ListComp)
@@ -6765,7 +6891,12 @@ T py_heappop(vector<T>& a) {
         if node.keywords or len(node.args) not in ({1, 2} if name == "sum" else {1}):
             return None
         generator = node.args[0]
-        if not isinstance(generator, ast.GeneratorExp) or len(generator.generators) != 1:
+        if isinstance(generator, ast.ListComp):
+            if name != "sum" or len(node.args) != 1:
+                return None
+        elif not isinstance(generator, ast.GeneratorExp):
+            return None
+        if len(generator.generators) != 1:
             return None
         clause = generator.generators[0]
         if clause.is_async:
@@ -6825,6 +6956,12 @@ T py_heappop(vector<T>& a) {
             return None
         parts = [f"([&]() -> {result_type.cpp()} {{"]
         sources = self.zip_sources(iterator, clause.target)
+        indexed = (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)
+                   and iterator.func.id == "enumerate" and "enumerate" not in self.analyzer.functions
+                   and "enumerate" not in self.context.env and not iterator.keywords
+                   and 1 <= len(iterator.args) <= 2 and isinstance(iterator.args[0], ast.Name)
+                   and self.analyzer.infer(iterator.args[0], self.context.env).kind in {"list", "deque", "string"}
+                   and isinstance(clause.target, (ast.Tuple, ast.List)) and len(clause.target.elts) == 2)
         if sources:
             index = self.context.temporary("index")
             # Capture the outer sequences before any generator variable can shadow them.
@@ -6835,6 +6972,16 @@ T py_heappop(vector<T>& a) {
                     parts.append(f"    auto&& {alias} = {source};")
                     sources[i] = alias
             header = self.zip_header(sources, index)
+        elif indexed:
+            source = self.context.temporary("source")
+            index = self.context.temporary("index")
+            parts.append(f"    auto&& {source} = {self.expr(iterator.args[0])};")
+            position = f"static_cast<i64>({index})"
+            if len(iterator.args) == 2:
+                start = self.context.temporary("start")
+                parts.append(f"    i64 {start} = {self.expr(iterator.args[1])};")
+                position = f"static_cast<i64>(static_cast<__int128>({start}) + static_cast<__int128>({index}))"
+            header = self.zip_header([source], index)
         elif is_range:
             if not 1 <= len(iterator.args) <= 3 or iterator.keywords:
                 return None
@@ -6884,15 +7031,19 @@ T py_heappop(vector<T>& a) {
             if sources:
                 for child, t, source in zip(clause.target.elts, item_type.args, sources):
                     bind(child, t, f"{source}[{index}]")
+            elif indexed:
+                bind(clause.target.elts[0], I64, position)
+                bind(clause.target.elts[1], item_type.args[1], f"{source}[{index}]")
             else:
                 bind(clause.target, item_type, item)
             for condition in clause.ifs:
                 parts.append(f"        if (!py_truth({self.expr(condition)})) continue;")
             expression = self.expr(generator.elt)
-            value = self.context.temporary("reduce_value")
-            parts.append(f"        {result_item.cpp()} {value} = {expression};")
+            if name != "sum":
+                value = self.context.temporary("reduce_value")
+                parts.append(f"        {result_item.cpp()} {value} = {expression};")
             if name == "sum":
-                parts.append(f"        {result} += {value};")
+                parts.append(f"        {result} += {expression};")
             elif name in {"min", "max"}:
                 comparison = "<" if name == "min" else ">"
                 parts.append(f"        if (!{result} || {value} {comparison} *{result}) {result} = {value};")
@@ -6913,8 +7064,28 @@ T py_heappop(vector<T>& a) {
         parts.append("}())")
         return "\n".join(parts)
 
-    def comprehension(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp, result_type: Type | None = None) -> str:
+    @staticmethod
+    def is_float_table(target: Type) -> bool:
+        if target.kind != "list":
+            return False
+        while target.kind == "list":
+            target = target.args[0]
+        return target == F64
+
+    def float_table_value(self, node: ast.expr, target: Type) -> str:
+        if target == F64:
+            return f"static_cast<double>({self.expr(node)})"
         if isinstance(node, ast.ListComp):
+            return self.comprehension(node, target)
+        if isinstance(node, ast.List):
+            items = ", ".join(self.float_table_value(item, target.args[0]) for item in node.elts)
+            return f"{target.cpp()}{{{items}}}"
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult) and isinstance(node.left, ast.List):
+            return f"py_repeat({self.float_table_value(node.left, target)}, {self.expr(node.right)})"
+        return self.expr(node)
+
+    def comprehension(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp, result_type: Type | None = None) -> str:
+        if isinstance(node, ast.ListComp) and (result_type is None or not self.is_float_table(result_type)):
             direct_input = self.direct_input_integer_comprehension(node)
             if direct_input is not None:
                 return direct_input
@@ -7007,6 +7178,9 @@ T py_heappop(vector<T>& a) {
                 parts.append(f"{prefix}    {result}[{self.expr(node.key)}] = {self.expr(node.value)};")
             elif isinstance(node, ast.SetComp):
                 parts.append(f"{prefix}    {result}.insert({self.expr(node.elt)});")
+            elif self.is_float_table(result_type):
+                value = self.float_table_value(node.elt, result_type.args[0])
+                parts.append(f"{prefix}    {result}.push_back({value});")
             elif isinstance(node.elt, ast.List) and not node.elt.elts:
                 parts.append(f"{prefix}    {result}.emplace_back();")
             else:
@@ -7888,7 +8062,8 @@ T py_heappop(vector<T>& a) {
         if attr == "heapify":
             return f"py_heapify({self.expr(node.args[0])})"
         if attr == "heappush":
-            return f"py_heappush({self.expr(node.args[0])}, {self.expr(node.args[1])})"
+            item = self.analyzer.heap_record(node.args[1], self.context.env)
+            return f"py_heappush({self.expr(node.args[0])}, {self.expr(item)})"
         if attr == "heappop":
             return f"py_heappop({self.expr(node.args[0])})"
         self.fail(f"unsupported heapq function: {attr}", node)
