@@ -263,19 +263,10 @@ def fps_add(
         O(max(N, M)).
     """
     if len(a) < len(b):
-        result = b.copy()
-        for i, value in enumerate(a):
-            value += result[i]
-            if value >= MOD:
-                value -= MOD
-            result[i] = value
-    else:
-        result = a.copy()
-        for i, value in enumerate(b):
-            value += result[i]
-            if value >= MOD:
-                value -= MOD
-            result[i] = value
+        a, b = b, a
+    result = a.copy()
+    for i in range(len(b)):
+        result[i] = (a[i] + b[i]) % MOD
     return result
 
 
@@ -294,22 +285,11 @@ def fps_sub(
     Space:
         O(max(N, M)).
     """
-    n = len(a)
-    m = len(b)
-    size = n if n > m else m
-    result = [0] * size
-    common = n if n < m else m
-    for i in range(common):
-        value = a[i] - b[i]
-        if value < 0:
-            value += MOD
-        result[i] = value
-    if n > common:
-        result[common:] = a[common:]
-    elif m > common:
-        for i in range(common, m):
-            value = b[i]
-            result[i] = MOD - value if value else 0
+    result = a.copy()
+    for i in range(min(len(a), len(b))):
+        result[i] = (a[i] - b[i]) % MOD
+    if len(a) < len(b):
+        result += [(-b[i]) % MOD for i in range(len(a), len(b))]
     return result
 
 
@@ -362,6 +342,16 @@ def fps_mul(
     return result[:deg]
 
 
+def _extend_quotient(result, start, a, b, terms, inverse):
+    for i in range(start, len(result)):
+        value = a[i] if i < len(a) else 0
+        for j in range(1, min(i + 1, terms)):
+            value -= b[j] * result[i - j]
+            if j & 7 == 0:
+                value %= MOD
+        result[i] = value % MOD * inverse % MOD
+
+
 def fps_inv(
     a: list[int],
     deg: int = -1,
@@ -390,17 +380,11 @@ def fps_inv(
     if input_size == 1:
         return result
     if deg <= 16 or input_size <= 16:
-        for i in range(1, deg):
-            value = 0
-            for j in range(1, min(i + 1, input_size)):
-                value += a[j] * result[i - j]
-                if j & 7 == 0:
-                    value %= MOD
-            result[i] = -value % MOD * result[0] % MOD
+        _extend_quotient(result, 1, (), a, input_size, result[0])
         return result
     length = 1
     inverse_length = _INV2
-    while length < deg:
+    while length + 8 < deg:
         size = length << 1
         f = [0] * size
         limit = len(a)
@@ -415,19 +399,18 @@ def fps_inv(
             f[i] = f[i] * value % MOD
         _butterfly_inv(f)
         f[:length] = [0] * length
-        for i in range(length, size):
-            f[i] = f[i] * inverse_length % MOD
         _butterfly(f)
         for i, value in enumerate(g):
             f[i] = f[i] * value % MOD
         _butterfly_inv(f)
         limit = size if size < deg else deg
+        scale = -inverse_length * inverse_length % MOD
         for i in range(length, limit):
-            result[i] = (
-                (MOD - f[i]) * inverse_length % MOD
-            )
+            result[i] = f[i] * scale % MOD
         length = size
         inverse_length = inverse_length * _INV2 % MOD
+    if length < deg:
+        _extend_quotient(result, length, (), a, input_size, result[0])
     return result
 
 
@@ -456,6 +439,47 @@ def fps_div(
         inverse = pow(b[0], MOD - 2, MOD)
         result = [value * inverse % MOD for value in a[:deg]]
         result += [0] * (deg - len(result))
+        return result
+    size = 1 << (deg - 1).bit_length()
+    half = size >> 1
+    if len(b) <= 16:
+        result = [0] * deg
+        _extend_quotient(result, 0, a, b, len(b), pow(b[0], MOD - 2, MOD))
+        return result
+    if deg >= 256 and deg - half <= 8:
+        result = fps_div(a, b, half)
+        result += [0] * (deg - half)
+        _extend_quotient(result, half, a, b, len(b), pow(b[0], MOD - 2, MOD))
+        return result
+    if deg >= 256 and min(deg, len(a)) > size - deg + 61:
+        inverse = fps_inv(b, half) + [0] * half
+        _butterfly(inverse)
+        low = a[:half] + [0] * (size - min(len(a), half))
+        _butterfly(low)
+        for i in range(size):
+            low[i] = low[i] * inverse[i] % MOD
+        _butterfly_inv(low)
+        scale = MOD - (MOD - 1) // size
+        for i in range(half):
+            low[i] = low[i] * scale % MOD
+        result = low[:half]
+        low[half:] = [0] * half
+        residual = b[:deg] + [0] * (size - min(len(b), deg))
+        _butterfly(low)
+        _butterfly(residual)
+        for i in range(size):
+            residual[i] = residual[i] * low[i] % MOD
+        del low
+        _butterfly_inv(residual)
+        residual[:half] = [0] * half
+        for i in range(half, deg):
+            value = a[i] if i < len(a) else 0
+            residual[i] = (value - residual[i] * scale) % MOD
+        _butterfly(residual)
+        for i in range(size):
+            residual[i] = residual[i] * inverse[i] % MOD
+        _butterfly_inv(residual)
+        result += [residual[i] * scale % MOD for i in range(half, deg)]
         return result
     result = _convolution(a[:deg], fps_inv(b, deg))
     result = result[:deg]
@@ -524,15 +548,14 @@ def fps_integral(a: list[int]) -> list[int]:
     result = [0] * (n + 1)
     if not n:
         return result
-    inverse = [0] * (n + 1)
-    inverse[1] = 1
+    result[1] = 1
     for i in range(2, n + 1):
         quotient, remainder = divmod(MOD, i)
-        inverse[i] = (
-            MOD - inverse[remainder] * quotient % MOD
+        result[i] = (
+            MOD - result[remainder] * quotient % MOD
         )
     for i, value in enumerate(a, 1):
-        result[i] = value * inverse[i] % MOD
+        result[i] = value * result[i] % MOD
     return result
 
 
@@ -558,15 +581,10 @@ def fps_log(
         return []
     if deg == 1:
         return [0]
+    if len(a) == 1:
+        return [0] * deg
     derivative = fps_diff(a[:deg])
-    result = _convolution(
-        derivative,
-        fps_inv(a, deg - 1),
-    )[:deg - 1]
-    result = fps_integral(result)
-    if len(result) < deg:
-        result += [0] * (deg - len(result))
-    return result
+    return fps_integral(fps_div(derivative, a, deg - 1))
 
 
 def fps_exp(
@@ -625,32 +643,25 @@ def fps_exp(
 
     result = [1, a[1] if len(a) > 1 else 0]
     inverse_result = [1]
-    transform_inverse = [0]
     transformed_inverse = [1, 1]
     length = 2
     while length < deg:
         transformed_result = result + [0] * length
         _butterfly(transformed_result)
-        transform_inverse = transformed_inverse
         work = [
             transformed_result[i]
-            * transform_inverse[i]
+            * transformed_inverse[i]
             % MOD
-            for i in range(len(transform_inverse))
+            for i in range(len(transformed_inverse))
         ]
         _butterfly_inv(work)
-        inv_size = inverse[len(work)]
-        for i in range(len(work)):
-            work[i] = work[i] * inv_size % MOD
         work[:length >> 1] = [0] * (length >> 1)
         _butterfly(work)
-        for i, value in enumerate(transform_inverse):
-            work[i] = work[i] * (MOD - value) % MOD
+        for i, value in enumerate(transformed_inverse):
+            work[i] = work[i] * value % MOD
         _butterfly_inv(work)
-        inv_size = inverse[len(work)]
-        for i in range(len(work)):
-            work[i] = work[i] * inv_size % MOD
-        inverse_result[length >> 1:] = work[length >> 1:]
+        scale = -inverse[length] * inverse[length] % MOD
+        inverse_result += [work[i] * scale % MOD for i in range(length >> 1, length)]
         transformed_inverse = (
             inverse_result + [0] * length
         )
@@ -672,13 +683,10 @@ def fps_exp(
                 derivative[i] * transformed_result[i] % MOD
             )
         _butterfly_inv(derivative)
-        inv_size = inverse[len(derivative)]
-        for i in range(len(derivative)):
-            derivative[i] = (
-                derivative[i] * inv_size % MOD
-            )
-        for i in range(1, len(result)):
-            derivative[i - 1] -= result[i] * i % MOD
+        inv_size = inverse[length]
+        for i in range(1, length):
+            derivative[i - 1] = (derivative[i - 1] * inv_size - result[i] * i) % MOD
+        derivative[-1] = derivative[-1] * inv_size % MOD
         derivative += derivative
         derivative[-1] = 0
         derivative[:length - 1] = [0] * (length - 1)
@@ -686,15 +694,9 @@ def fps_exp(
         for i, value in enumerate(transformed_inverse):
             derivative[i] = derivative[i] * value % MOD
         _butterfly_inv(derivative)
-        inv_size = inverse[len(derivative)]
-        for i in range(len(derivative)):
-            derivative[i] = (
-                derivative[i] * inv_size % MOD
-            )
+        inv_size = inverse[length * 2]
         for i in range(length * 2 - 1, length - 1, -1):
-            derivative[i] = (
-                derivative[i - 1] * inverse[i] % MOD
-            )
+            derivative[i] = derivative[i - 1] * inv_size % MOD * inverse[i] % MOD
         derivative[:length] = [0] * length
         upper = len(a)
         if upper > length << 1:
@@ -705,14 +707,9 @@ def fps_exp(
         for i, value in enumerate(transformed_result):
             derivative[i] = derivative[i] * value % MOD
         _butterfly_inv(derivative)
-        inv_size = inverse[len(derivative)]
-        for i in range(len(derivative)):
-            derivative[i] = (
-                derivative[i] * inv_size % MOD
-            )
-        result[length:] = derivative[length:]
+        result += [derivative[i] * inv_size % MOD for i in range(length, min(length * 2, deg))]
         length <<= 1
-    return result[:deg]
+    return result
 
 
 def fps_pow(
@@ -967,9 +964,18 @@ def fps_eval(a: list[int], x: int) -> int:
     Space:
         O(1).
     """
+    x %= MOD
+    x2 = x * x % MOD
+    x3 = x2 * x % MOD
+    x4 = x3 * x % MOD
     result = 0
-    for value in reversed(a):
-        result = (result * x + value) % MOD
+    i = len(a)
+    while i >= 4:
+        i -= 4
+        result = (result * x4 + a[i + 3] * x3 + a[i + 2] * x2 + a[i + 1] * x + a[i]) % MOD
+    while i:
+        i -= 1
+        result = (result * x + a[i]) % MOD
     return result
 
 
@@ -1295,21 +1301,7 @@ def polynomial_add(
     Space:
         O(max(N, M)).
     """
-    if len(a) < len(b):
-        result = b.copy()
-        for i, value in enumerate(a):
-            value += result[i]
-            if value >= MOD:
-                value -= MOD
-            result[i] = value
-    else:
-        result = a.copy()
-        for i, value in enumerate(b):
-            value += result[i]
-            if value >= MOD:
-                value -= MOD
-            result[i] = value
-    return _trim(result)
+    return _trim(fps_add(a, b))
 
 
 def polynomial_sub(
@@ -1324,23 +1316,7 @@ def polynomial_sub(
     Space:
         O(max(N, M)).
     """
-    n = len(a)
-    m = len(b)
-    size = n if n > m else m
-    result = [0] * size
-    common = n if n < m else m
-    for i in range(common):
-        value = a[i] - b[i]
-        if value < 0:
-            value += MOD
-        result[i] = value
-    if n > common:
-        result[common:] = a[common:]
-    elif m > common:
-        for i in range(common, m):
-            value = b[i]
-            result[i] = MOD - value if value else 0
-    return _trim(result)
+    return _trim(fps_sub(a, b))
 
 
 def polynomial_mul(
@@ -1716,16 +1692,8 @@ def _polynomial_divmod(
         del dividend[m - 1:]
         return _trim(quotient), _trim(dividend)
 
-    reversed_dividend = [
-        dividend[n - 1 - i]
-        for i in range(quotient_size)
-    ]
-    reversed_divisor = divisor[::-1]
-    inverse = fps_inv(reversed_divisor, quotient_size)
-    reversed_quotient = _convolution(
-        reversed_dividend, inverse
-    )[:quotient_size]
-    quotient = reversed_quotient[::-1]
+    quotient = fps_div(dividend[:m - 2:-1], divisor[::-1], quotient_size)
+    quotient.reverse()
     if not need_remainder:
         return _trim(quotient), []
     product = _convolution(quotient, divisor)
@@ -2067,10 +2035,7 @@ def polynomial_eval(a: list[int], x: int) -> int:
     Space:
         O(1).
     """
-    result = 0
-    for value in reversed(a):
-        result = (result * x + value) % MOD
-    return result
+    return fps_eval(a, x)
 
 
 def polynomial_taylor_shift(
@@ -3095,18 +3060,14 @@ def _bostan_mori_ntt(
     _butterfly(p)
     _butterfly(q)
 
-    bit_reversal = [0] * half
-    height = half.bit_length() - 1
-    for i in range(1, half):
-        bit_reversal[i] = (
-            (bit_reversal[i >> 1] >> 1)
-            | ((i & 1) << (height - 1))
-        )
-    inverse_root = pow(
-        pow(3, MOD - 2, MOD),
-        (MOD - 1) // size,
-        MOD,
-    )
+    factors = [_INV2] * half
+    root = pow(3, MOD - 1 - (MOD - 1) // size, MOD)
+    step = half >> 1
+    while step:
+        for i in range(0, half, step << 1):
+            factors[i + step] = factors[i] * root % MOD
+        root = root * root % MOD
+        step >>= 1
     next_p = [0] * half
     next_q = [0] * half
     while k:
@@ -3117,8 +3078,7 @@ def _bostan_mori_ntt(
                 q[i << 1] * q[i << 1 | 1] % MOD
             )
         if k & 1:
-            factor = _INV2
-            for i in bit_reversal:
+            for i, factor in enumerate(factors):
                 next_p[i] = (
                     (
                         p[i << 1] * q[i << 1 | 1]
@@ -3126,7 +3086,6 @@ def _bostan_mori_ntt(
                     ) % MOD
                     * factor % MOD
                 )
-                factor = factor * inverse_root % MOD
         else:
             for i in range(half):
                 next_p[i] = (
