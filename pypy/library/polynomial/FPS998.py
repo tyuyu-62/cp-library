@@ -43,118 +43,319 @@ _IRATE3 = (
     768022760, 859816005, 914661783, 430819711, 272774365,
     530924681, 0,
 )
+_RATE4 = (
+    0, 929031873, 87557064, 598423874, 616982011, 201593568,
+    232511089, 753620195, 456920719, 839775312, 121789031, 478859567,
+    973577082, 235091259, 218629620, 137583412, 285594834, 801846683,
+    675450866, 932092967, 424208178, 0,
+)
+_IRATE4 = (
+    0, 337190230, 452798380, 320678134, 895916570, 983211893,
+    817235580, 407057022, 506517522, 435664044, 370847318, 910834781,
+    237271015, 763328711, 842971555, 379840935, 383893893, 737422053,
+    724467863, 255520286, 56688345, 0,
+)
 
 
-def _butterfly(a: list[int]) -> None:
+def _butterfly(a: list[int], zero_half: int = 0) -> None:
+    """Transform in place. zero_half is 1 for a zero upper half, -1 for a zero lower half."""
     n = len(a)
     h = (n - 1).bit_length()
-    length = 0
-    while length < h:
-        if h - length == 1:
-            p = 1 << (h - length - 1)
-            rot = 1
-            for s in range(1 << length):
-                offset = s << (h - length)
-                for i in range(p):
-                    left = a[i + offset]
-                    right = a[i + offset + p] * rot
-                    a[i + offset] = (left + right) % MOD
-                    a[i + offset + p] = (left - right) % MOD
-                rot = (
-                    rot
-                    * _RATE2[(~s & -~s).bit_length()]
-                    % MOD
-                )
-            length += 1
+    length = (h - 2) % 3 if h >= 2 else h
+    if length == 1:
+        half = n >> 1
+        if zero_half > 0 and n > 2:
+            for i in range(half):
+                a[i + half] = a[i]
+        elif zero_half < 0:
+            for i in range(half):
+                value = a[i + half]
+                a[i] = value % MOD
+                a[i + half] = -value % MOD
         else:
-            p = 1 << (h - length - 2)
-            rot = 1
-            for s in range(1 << length):
-                rot2 = rot * rot % MOD
-                rot3 = rot2 * rot % MOD
-                offset = s << (h - length)
-                for i in range(p):
-                    a0 = a[i + offset]
-                    a1 = a[i + offset + p] * rot
-                    a2 = a[i + offset + p * 2] * rot2
-                    a3 = a[i + offset + p * 3] * rot3
-                    imag = (a1 - a3) % MOD * _IMAG
-                    a[i + offset] = (
-                        a0 + a2 + a1 + a3
-                    ) % MOD
-                    a[i + offset + p] = (
-                        a0 + a2 - a1 - a3
-                    ) % MOD
-                    a[i + offset + p * 2] = (
-                        a0 - a2 + imag
-                    ) % MOD
-                    a[i + offset + p * 3] = (
-                        a0 - a2 - imag
-                    ) % MOD
-                rot = (
-                    rot
-                    * _RATE3[(~s & -~s).bit_length()]
-                    % MOD
-                )
-            length += 2
+            for i in range(half):
+                left = a[i]
+                right = a[i + half]
+                a[i] = (left + right) % MOD
+                a[i + half] = (left - right) % MOD
+    elif length == 2:
+        p = n >> 2
+        if zero_half > 0:
+            for i in range(p):
+                a0 = a[i]
+                a1 = a[i + p]
+                imag = a1 * _IMAG
+                a[i] = (a0 + a1) % MOD
+                a[i + p] = (a0 - a1) % MOD
+                a[i + 2 * p] = (a0 + imag) % MOD
+                a[i + 3 * p] = (a0 - imag) % MOD
+        elif zero_half < 0:
+            for i in range(p):
+                a2 = a[i + 2 * p]
+                a3 = a[i + 3 * p]
+                imag = a3 * _IMAG
+                a[i] = (a2 + a3) % MOD
+                a[i + p] = (a2 - a3) % MOD
+                a[i + 2 * p] = (-a2 - imag) % MOD
+                a[i + 3 * p] = (-a2 + imag) % MOD
+        else:
+            for i in range(p):
+                a0 = a[i]
+                a1 = a[i + p]
+                a2 = a[i + 2 * p]
+                a3 = a[i + 3 * p]
+                imag = (a1 - a3) * _IMAG
+                a[i] = (a0 + a2 + a1 + a3) % MOD
+                a[i + p] = (a0 + a2 - a1 - a3) % MOD
+                a[i + 2 * p] = (a0 - a2 + imag) % MOD
+                a[i + 3 * p] = (a0 - a2 - imag) % MOD
+    while length + 2 < h:
+        p = 1 << (h - length - 3)
+        rot1 = 1
+        for block, offset in enumerate(range(0, n, p * 8)):
+            rot2 = rot1 * rot1 % MOD
+            rot3 = rot2 * rot1 % MOD
+            rot4 = rot2 * rot2 % MOD
+            rot5 = rot4 * rot1 % MOD
+            rot6 = rot3 * rot3 % MOD
+            rot7 = rot6 * rot1 % MOD
+            offset1 = offset + p
+            offset2 = offset + p * 2
+            offset3 = offset + p * 3
+            offset4 = offset + p * 4
+            offset5 = offset + p * 5
+            offset6 = offset + p * 6
+            offset7 = offset + p * 7
+            i = 0
+            while i < p:
+                a0 = a[offset + i]
+                a1 = a[offset1 + i] * rot1
+                a2 = a[offset2 + i] * rot2
+                a3 = a[offset3 + i] * rot3
+                a4 = a[offset4 + i] * rot4
+                a5 = a[offset5 + i] * rot5
+                a6 = a[offset6 + i] * rot6
+                a7 = a[offset7 + i] * rot7
+                s0 = a0 + a4
+                s1 = a1 + a5
+                s2 = a2 + a6
+                s3 = a3 + a7
+                d0 = a0 - a4
+                d1 = ((a1 - a5) % MOD) * 372528824
+                d2 = ((a2 - a6) % MOD) * _IMAG
+                d3 = ((a3 - a7) % MOD) * 488723995
+                even = s0 + s2
+                odd = s1 + s3
+                diff = s0 - s2
+                imag = ((s1 - s3) % MOD) * _IMAG
+                a[offset + i] = (even + odd) % MOD
+                a[offset1 + i] = (even - odd) % MOD
+                a[offset2 + i] = (diff + imag) % MOD
+                a[offset3 + i] = (diff - imag) % MOD
+                even = d0 + d2
+                odd = d1 + d3
+                diff = d0 - d2
+                imag = ((d1 - d3) % MOD) * _IMAG
+                a[offset4 + i] = (even + odd) % MOD
+                a[offset5 + i] = (even - odd) % MOD
+                a[offset6 + i] = (diff + imag) % MOD
+                a[offset7 + i] = (diff - imag) % MOD
+                i += 1
+                a0 = a[offset + i]
+                a1 = a[offset1 + i] * rot1
+                a2 = a[offset2 + i] * rot2
+                a3 = a[offset3 + i] * rot3
+                a4 = a[offset4 + i] * rot4
+                a5 = a[offset5 + i] * rot5
+                a6 = a[offset6 + i] * rot6
+                a7 = a[offset7 + i] * rot7
+                s0 = a0 + a4
+                s1 = a1 + a5
+                s2 = a2 + a6
+                s3 = a3 + a7
+                d0 = a0 - a4
+                d1 = ((a1 - a5) % MOD) * 372528824
+                d2 = ((a2 - a6) % MOD) * _IMAG
+                d3 = ((a3 - a7) % MOD) * 488723995
+                even = s0 + s2
+                odd = s1 + s3
+                diff = s0 - s2
+                imag = ((s1 - s3) % MOD) * _IMAG
+                a[offset + i] = (even + odd) % MOD
+                a[offset1 + i] = (even - odd) % MOD
+                a[offset2 + i] = (diff + imag) % MOD
+                a[offset3 + i] = (diff - imag) % MOD
+                even = d0 + d2
+                odd = d1 + d3
+                diff = d0 - d2
+                imag = ((d1 - d3) % MOD) * _IMAG
+                a[offset4 + i] = (even + odd) % MOD
+                a[offset5 + i] = (even - odd) % MOD
+                a[offset6 + i] = (diff + imag) % MOD
+                a[offset7 + i] = (diff - imag) % MOD
+                i += 1
+            rot1 = rot1 * _RATE4[(~block & -~block).bit_length()] % MOD
+        length += 3
+
+    rot = 1
+    for block in range(n >> 2):
+        i = block << 2
+        rot2 = rot * rot % MOD
+        rot3 = rot2 * rot % MOD
+        a0 = a[i]
+        a1 = a[i + 1] * rot
+        a2 = a[i + 2] * rot2
+        a3 = a[i + 3] * rot3
+        imag = (a1 - a3) % MOD * _IMAG
+        a[i] = (a0 + a2 + (a1 + a3)) % MOD
+        a[i + 1] = (a0 + a2 - (a1 + a3)) % MOD
+        a[i + 2] = (a0 - a2 + imag) % MOD
+        a[i + 3] = (a0 - a2 - imag) % MOD
+        rot = rot * _RATE3[(~block & -~block).bit_length()] % MOD
 
 
 def _butterfly_inv(a: list[int]) -> None:
     n = len(a)
     h = (n - 1).bit_length()
-    length = h
-    while length:
-        if length == 1:
-            p = 1 << (h - length)
-            irot = 1
-            for s in range(1 << (length - 1)):
-                offset = s << (h - length + 1)
-                for i in range(p):
-                    left = a[i + offset]
-                    right = a[i + offset + p]
-                    a[i + offset] = (left + right) % MOD
-                    a[i + offset + p] = (
-                        (left - right) * irot % MOD
-                    )
-                irot = (
-                    irot
-                    * _IRATE2[(~s & -~s).bit_length()]
-                    % MOD
-                )
-            length -= 1
-        else:
-            p = 1 << (h - length)
-            irot = 1
-            for s in range(1 << (length - 2)):
-                irot2 = irot * irot % MOD
-                irot3 = irot2 * irot % MOD
-                offset = s << (h - length + 2)
-                for i in range(p):
-                    a0 = a[i + offset]
-                    a1 = a[i + offset + p]
-                    a2 = a[i + offset + p * 2]
-                    a3 = a[i + offset + p * 3]
-                    imag = (a2 - a3) * _IIMAG % MOD
-                    a[i + offset] = (
-                        a0 + a1 + a2 + a3
-                    ) % MOD
-                    a[i + offset + p] = (
-                        (a0 - a1 + imag) * irot % MOD
-                    )
-                    a[i + offset + p * 2] = (
-                        (a0 + a1 - a2 - a3)
-                        * irot2
-                        % MOD
-                    )
-                    a[i + offset + p * 3] = (
-                        (a0 - a1 - imag) * irot3 % MOD
-                    )
-                irot = (
-                    irot
-                    * _IRATE3[(~s & -~s).bit_length()]
-                    % MOD
-                )
-            length -= 2
+    irot = 1
+    for block in range(n >> 2):
+        i = block << 2
+        irot2 = irot * irot % MOD
+        irot3 = irot2 * irot % MOD
+        a0 = a[i]
+        a1 = a[i + 1]
+        a2 = a[i + 2]
+        a3 = a[i + 3]
+        imag = (a2 - a3) * _IIMAG % MOD
+        a[i] = (a0 + a1 + (a2 + a3)) % MOD
+        a[i + 1] = (a0 - a1 + imag) * irot % MOD
+        a[i + 2] = (a0 + a1 - (a2 + a3)) * irot2 % MOD
+        a[i + 3] = (a0 - a1 - imag) * irot3 % MOD
+        irot = irot * _IRATE3[(~block & -~block).bit_length()] % MOD
+    length = h - 2 if h >= 2 else h
+    if length > 2:
+        rot1 = 1
+        for block, offset in enumerate(range(0, n, 32)):
+            rot2 = rot1 * rot1 % MOD
+            rot3 = rot2 * rot1 % MOD
+            rot4 = rot2 * rot2 % MOD
+            rot5 = rot4 * rot1 % MOD
+            rot6 = rot3 * rot3 % MOD
+            rot7 = rot6 * rot1 % MOD
+            for i in range(4):
+                a0 = a[offset + i]
+                a1 = a[offset + i + 4]
+                a2 = a[offset + i + 8]
+                a3 = a[offset + i + 12]
+                a4 = a[offset + i + 16]
+                a5 = a[offset + i + 20]
+                a6 = a[offset + i + 24]
+                a7 = a[offset + i + 28]
+                even = a0 + a1
+                odd = a2 + a3
+                diff = a0 - a1
+                imag = (a2 - a3) * _IIMAG % MOD
+                s0 = even + odd
+                s1 = diff + imag
+                s2 = even - odd
+                s3 = diff - imag
+                even = a4 + a5
+                odd = a6 + a7
+                diff = a4 - a5
+                imag = (a6 - a7) * _IIMAG % MOD
+                d0 = even + odd
+                d1 = ((diff + imag) * 509520358) % MOD
+                d2 = ((even - odd) * 86583718) % MOD
+                d3 = ((diff - imag) * 625715529) % MOD
+                a[offset + i] = (s0 + d0) % MOD
+                a[offset + i + 16] = (s0 - d0) * rot4 % MOD
+                a[offset + i + 4] = (s1 + d1) * rot1 % MOD
+                a[offset + i + 20] = (s1 - d1) * rot5 % MOD
+                a[offset + i + 8] = (s2 + d2) * rot2 % MOD
+                a[offset + i + 24] = (s2 - d2) * rot6 % MOD
+                a[offset + i + 12] = (s3 + d3) * rot3 % MOD
+                a[offset + i + 28] = (s3 - d3) * rot7 % MOD
+            rot1 = rot1 * _IRATE4[(~block & -~block).bit_length()] % MOD
+        length -= 3
+    while length > 2:
+        p = 1 << (h - length)
+        rot1 = 1
+        for block, offset in enumerate(range(0, n, p * 8)):
+            rot2 = rot1 * rot1 % MOD
+            rot3 = rot2 * rot1 % MOD
+            rot4 = rot2 * rot2 % MOD
+            rot5 = rot4 * rot1 % MOD
+            rot6 = rot3 * rot3 % MOD
+            rot7 = rot6 * rot1 % MOD
+            w1 = rot1 * 509520358 % MOD
+            w5 = rot5 * 509520358 % MOD
+            w2 = rot2 * 86583718 % MOD
+            w6 = rot6 * 86583718 % MOD
+            w3 = rot3 * 625715529 % MOD
+            w7 = rot7 * 625715529 % MOD
+            offset1 = offset + p
+            offset2 = offset + p * 2
+            offset3 = offset + p * 3
+            offset4 = offset + p * 4
+            offset5 = offset + p * 5
+            offset6 = offset + p * 6
+            offset7 = offset + p * 7
+            i = 0
+            while i < p:
+                a0 = a[offset + i]
+                a1 = a[offset1 + i]
+                a2 = a[offset2 + i]
+                a3 = a[offset3 + i]
+                a4 = a[offset4 + i]
+                a5 = a[offset5 + i]
+                a6 = a[offset6 + i]
+                a7 = a[offset7 + i]
+                even = a0 + a1
+                odd = a2 + a3
+                diff = a0 - a1
+                imag = (a2 - a3) * _IIMAG % MOD
+                s0 = even + odd
+                s1 = diff + imag
+                s2 = even - odd
+                s3 = diff - imag
+                even = a4 + a5
+                odd = a6 + a7
+                diff = a4 - a5
+                imag = (a6 - a7) * _IIMAG % MOD
+                d0 = even + odd
+                d1 = diff + imag
+                d2 = even - odd
+                d3 = diff - imag
+                a[offset + i] = (s0 + d0) % MOD
+                a[offset4 + i] = (s0 - d0) * rot4 % MOD
+                a[offset1 + i] = (s1 * rot1 + d1 * w1) % MOD
+                a[offset5 + i] = (s1 * rot5 - d1 * w5) % MOD
+                a[offset2 + i] = (s2 * rot2 + d2 * w2) % MOD
+                a[offset6 + i] = (s2 * rot6 - d2 * w6) % MOD
+                a[offset3 + i] = (s3 * rot3 + d3 * w3) % MOD
+                a[offset7 + i] = (s3 * rot7 - d3 * w7) % MOD
+                i += 1
+            rot1 = rot1 * _IRATE4[(~block & -~block).bit_length()] % MOD
+        length -= 3
+    if length == 1:
+        half = n >> 1
+        for i in range(half):
+            left = a[i]
+            right = a[i + half]
+            a[i] = (left + right) % MOD
+            a[i + half] = (left - right) % MOD
+    elif length == 2:
+        p = n >> 2
+        for i in range(p):
+            a0 = a[i]
+            a1 = a[i + p]
+            a2 = a[i + 2 * p]
+            a3 = a[i + 3 * p]
+            imag = (a2 - a3) * _IIMAG
+            a[i] = (a0 + a1 + a2 + a3) % MOD
+            a[i + p] = (a0 - a1 + imag) % MOD
+            a[i + 2 * p] = (a0 + a1 - a2 - a3) % MOD
+            a[i + 3 * p] = (a0 - a1 - imag) % MOD
 
 
 def _convolution(
@@ -195,16 +396,14 @@ def _convolution(
                 if j & 7 == 7:
                     value %= MOD
             tail[i] = value % MOD
-    x = a.copy()
-    x += [0] * (size - n)
-    _butterfly(x)
+    x = a + [0] * (size - n)
+    _butterfly(x, int(n <= size >> 1))
     if a is b:
         for i, value in enumerate(x):
             x[i] = value * value % MOD
     else:
-        y = b.copy()
-        y += [0] * (size - m)
-        _butterfly(y)
+        y = b + [0] * (size - m)
+        _butterfly(y, int(m <= size >> 1))
         for i, value in enumerate(y):
             x[i] = x[i] * value % MOD
     _butterfly_inv(x)
@@ -386,20 +585,16 @@ def fps_inv(
     inverse_length = _INV2
     while length + 8 < deg:
         size = length << 1
-        f = [0] * size
-        limit = len(a)
-        if limit > size:
-            limit = size
-        f[:limit] = a[:limit]
-        g = [0] * size
-        g[:length] = result[:length]
-        _butterfly(f)
-        _butterfly(g)
+        f = a[:min(size, input_size)]
+        f += [0] * (size - len(f))
+        g = result[:length] + [0] * length
+        _butterfly(f, int(input_size <= length))
+        _butterfly(g, 1)
         for i, value in enumerate(g):
             f[i] = f[i] * value % MOD
         _butterfly_inv(f)
         f[:length] = [0] * length
-        _butterfly(f)
+        _butterfly(f, -1)
         for i, value in enumerate(g):
             f[i] = f[i] * value % MOD
         _butterfly_inv(f)
@@ -453,9 +648,9 @@ def fps_div(
         return result
     if deg >= 256 and min(deg, len(a)) > size - deg + 61:
         inverse = fps_inv(b, half) + [0] * half
-        _butterfly(inverse)
+        _butterfly(inverse, 1)
         low = a[:half] + [0] * (size - min(len(a), half))
-        _butterfly(low)
+        _butterfly(low, 1)
         for i in range(size):
             low[i] = low[i] * inverse[i] % MOD
         _butterfly_inv(low)
@@ -465,7 +660,7 @@ def fps_div(
         result = low[:half]
         low[half:] = [0] * half
         residual = b[:deg] + [0] * (size - min(len(b), deg))
-        _butterfly(low)
+        _butterfly(low, 1)
         _butterfly(residual)
         for i in range(size):
             residual[i] = residual[i] * low[i] % MOD
@@ -475,7 +670,7 @@ def fps_div(
         for i in range(half, deg):
             value = a[i] if i < len(a) else 0
             residual[i] = (value - residual[i] * scale) % MOD
-        _butterfly(residual)
+        _butterfly(residual, -1)
         for i in range(size):
             residual[i] = residual[i] * inverse[i] % MOD
         _butterfly_inv(residual)
@@ -647,7 +842,7 @@ def fps_exp(
     length = 2
     while length < deg:
         transformed_result = result + [0] * length
-        _butterfly(transformed_result)
+        _butterfly(transformed_result, 1)
         work = [
             transformed_result[i]
             * transformed_inverse[i]
@@ -656,7 +851,7 @@ def fps_exp(
         ]
         _butterfly_inv(work)
         work[:length >> 1] = [0] * (length >> 1)
-        _butterfly(work)
+        _butterfly(work, -1)
         for i, value in enumerate(transformed_inverse):
             work[i] = work[i] * value % MOD
         _butterfly_inv(work)
@@ -665,7 +860,7 @@ def fps_exp(
         transformed_inverse = (
             inverse_result + [0] * length
         )
-        _butterfly(transformed_inverse)
+        _butterfly(transformed_inverse, 1)
 
         input_limit = len(a)
         if input_limit > length:
@@ -902,11 +1097,11 @@ def fps_sqrt(
             if index < size:
                 value -= source[index]
             delta[index] = value
-        _butterfly(delta)
+        _butterfly(delta, -1)
 
         transformed_inverse = [0] * double_length
         transformed_inverse[:length] = inverse[:length]
-        _butterfly(transformed_inverse)
+        _butterfly(transformed_inverse, 1)
         for i in range(double_length):
             delta[i] = (
                 delta[i] * transformed_inverse[i] % MOD
@@ -940,7 +1135,7 @@ def fps_sqrt(
             error[i] = (
                 error[i] * inverse_double_length % MOD
             )
-        _butterfly(error)
+        _butterfly(error, -1)
         for i in range(double_length):
             error[i] = (
                 error[i] * transformed_inverse[i] % MOD
@@ -1085,7 +1280,7 @@ def fps_compose(
             return values
         full_size = (width * block_count) << 1
         transformed = current + [0] * full_size
-        _butterfly(transformed)
+        _butterfly(transformed, 1)
         product = [
             transformed[i] * transformed[i + 1] % MOD
             for i in range(0, full_size << 1, 2)
@@ -3057,8 +3252,8 @@ def _bostan_mori_ntt(
     p += [0] * (size - len(p))
     q = denominator.copy()
     q += [0] * (size - len(q))
-    _butterfly(p)
-    _butterfly(q)
+    _butterfly(p, 1)
+    _butterfly(q, 1)
 
     factors = [_INV2] * half
     root = pow(3, MOD - 1 - (MOD - 1) // size, MOD)
@@ -3519,7 +3714,7 @@ def power_projection(
             encoded_numerator += [0] * (numerator_transform_size - len(encoded_numerator))
             encoded_denominator += [0] * (size - len(encoded_denominator))
             _butterfly(encoded_numerator)
-            _butterfly(encoded_denominator)
+            _butterfly(encoded_denominator, 1)
             product_q = [
                 encoded_denominator[i] * encoded_denominator[i + 1] % MOD
                 for i in range(0, size, 2)
