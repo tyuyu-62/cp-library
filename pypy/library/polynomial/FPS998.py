@@ -2898,6 +2898,36 @@ def multipoint_evaluation(
     return list(result[size:size + n])
 
 
+def lagrange_interpolation(
+    k: int, values: list[int], l: int = 0
+) -> int:
+    """Return f(k) modulo 998244353 given values[i] = f(l + i) for a polynomial of degree below len(values).
+
+    Constraints:
+        1 <= len(values) <= MOD and 0 <= values[i] < MOD.
+
+    Time:
+        O(len(values)).
+
+    Space:
+        O(1).
+    """
+    x = (k - l) % MOD
+    d = len(values) - 1
+    if x <= d:
+        return values[x]
+    result = values[0]
+    product = factorial = 1
+    for i in range(1, d + 1):
+        product = product * (x - i + 1) % MOD
+        factorial = factorial * (d - i + 1) % MOD
+        result = (
+            result * (i - x) % MOD * i
+            + values[i] * product % MOD * factorial
+        ) % MOD
+    return result * pow(factorial * factorial % MOD, MOD - 2, MOD) % MOD
+
+
 def polynomial_interpolation(
     points: list[int],
     values: list[int],

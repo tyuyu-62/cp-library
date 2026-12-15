@@ -967,6 +967,37 @@ def _build_product_tree(points: list[int], mod: int):
     return (size, tree)
 
 
+def lagrange_interpolation(
+    k: int, values: list[int], l: int = 0, mod: int = 998244353
+) -> int:
+    """Return f(k) modulo mod given values[i] = f(l + i) for a polynomial of degree below len(values).
+
+    Constraints:
+        mod is prime and 2 <= mod <= 2**31 - 1.
+        1 <= len(values) <= mod and 0 <= values[i] < mod.
+
+    Time:
+        O(len(values) + log mod).
+
+    Space:
+        O(1).
+    """
+    x = (k - l) % mod
+    d = len(values) - 1
+    if x <= d:
+        return values[x]
+    result = values[0]
+    product = factorial = 1
+    for i in range(1, d + 1):
+        product = product * (x - i + 1) % mod
+        factorial = factorial * (d - i + 1) % mod
+        result = (
+            result * (i - x) % mod * i
+            + values[i] * product % mod * factorial
+        ) % mod
+    return result * pow(factorial * factorial % mod, mod - 2, mod) % mod
+
+
 def polynomial_interpolation(
     points: list[int], values: list[int], mod: int = 998244353
 ) -> list[int]:
