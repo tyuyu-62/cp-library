@@ -58,6 +58,69 @@ _IRATE4 = (
 )
 
 
+def _pow998(x: int, y: int) -> int:
+    result = 1
+    while y:
+        if y & 1:
+            result = result * x % 998244353
+        x = x * x % 998244353
+        y >>= 1
+    return result
+
+
+def _inv998(x: int) -> int:
+    x2 = x * x % 998244353
+    x3 = x2 * x % 998244353
+    x6 = x3 * x3 % 998244353
+    x7 = x6 * x % 998244353
+    x14 = x7 * x7 % 998244353
+    x15 = x14 * x % 998244353
+    y = x14 * x14 % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    x118 = y * x6 % 998244353
+    y = x15 * x15 % 998244353
+    y = y * y % 998244353
+    x120 = y * y % 998244353
+    x127 = x120 * x7 % 998244353
+    y = x120 * x120 % 998244353
+    x255 = y * x15 % 998244353
+    y = x255 * x255 % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    x65535 = y * x255 % 998244353
+    y = x118 * x118 % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    x15231 = y * x127 % 998244353
+    y = x15231 * x15231 % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    y = y * y % 998244353
+    return y * x65535 % 998244353
+
+
 def _butterfly(a: list[int], zero_half: int = 0) -> None:
     """Transform in place. zero_half is 1 for a zero upper half, -1 for a zero lower half."""
     n = len(a)
@@ -408,7 +471,7 @@ def _convolution(
         for i, value in enumerate(y):
             x[i] = x[i] * value % MOD
     _butterfly_inv(x)
-    inverse = pow(size, MOD - 2, MOD)
+    inverse = MOD - (MOD - 1) // size
     if tail:
         result = [value * inverse % MOD for value in x]
         for i, value in enumerate(tail):
@@ -573,7 +636,7 @@ def fps_inv(
     if not deg:
         return []
     result = [0] * deg
-    result[0] = pow(a[0], MOD - 2, MOD)
+    result[0] = _inv998(a[0])
     input_size = min(len(a), deg)
     while input_size > 1 and not a[input_size - 1]:
         input_size -= 1
@@ -632,7 +695,7 @@ def fps_div(
     if not deg:
         return []
     if len(b) == 1:
-        inverse = pow(b[0], MOD - 2, MOD)
+        inverse = _inv998(b[0])
         result = [value * inverse % MOD for value in a[:deg]]
         result += [0] * (deg - len(result))
         return result
@@ -640,12 +703,12 @@ def fps_div(
     half = size >> 1
     if len(b) <= 16:
         result = [0] * deg
-        _extend_quotient(result, 0, a, b, len(b), pow(b[0], MOD - 2, MOD))
+        _extend_quotient(result, 0, a, b, len(b), _inv998(b[0]))
         return result
     if deg >= 256 and deg - half <= 8:
         result = fps_div(a, b, half)
         result += [0] * (deg - half)
-        _extend_quotient(result, half, a, b, len(b), pow(b[0], MOD - 2, MOD))
+        _extend_quotient(result, half, a, b, len(b), _inv998(b[0]))
         return result
     if deg >= 256 and min(deg, len(a)) > size - deg + 61:
         inverse = fps_inv(b, half) + [0] * half
@@ -949,7 +1012,7 @@ def fps_pow(
         source = a[leading:leading + size]
         return [0] * shift + fps_mul(source, source, size)
     constant = a[leading]
-    inverse_constant = pow(constant, MOD - 2, MOD)
+    inverse_constant = _inv998(constant)
     normalized = [
         a[i] * inverse_constant % MOD
         for i in range(leading, limit)
@@ -1006,15 +1069,25 @@ def fps_pow_cyclic(
             if value >= MOD:
                 value -= MOD
             result[index] = value
+    exponent = (exponent - 1) % (MOD - 1) + 1
     if exponent == 1:
         return result
 
-    exponent = (exponent - 1) % (MOD - 1) + 1
     _butterfly(result)
-    for i, value in enumerate(result):
-        result[i] = pow(value, exponent, MOD)
+    if exponent == 2:
+        for i, value in enumerate(result):
+            result[i] = value * value % MOD
+    elif exponent == 3:
+        for i, value in enumerate(result):
+            result[i] = value * value % MOD * value % MOD
+    elif exponent <= 32:
+        for i, value in enumerate(result):
+            result[i] = pow(value, exponent, MOD)
+    else:
+        for i, value in enumerate(result):
+            result[i] = _pow998(value, exponent)
     _butterfly_inv(result)
-    inverse = pow(size, MOD - 2, MOD)
+    inverse = MOD - (MOD - 1) // size
     for i, value in enumerate(result):
         result[i] = value * inverse % MOD
     return result
@@ -1066,7 +1139,7 @@ def fps_sqrt(
     result = [0] * size
     inverse = [0] * size
     result[0] = root
-    inverse[0] = pow(root, MOD - 2, MOD)
+    inverse[0] = _inv998(root)
     if size <= 64:
         scale = inverse[0] * _INV2 % MOD
         for i in range(1, size):
@@ -1264,7 +1337,7 @@ def fps_compose(
         for i in range(transform_size):
             left[i] = left[i] * transformed[i ^ 1] % MOD
         _butterfly_inv(left)
-        inverse_size = pow(transform_size, MOD - 2, MOD)
+        inverse_size = MOD - (MOD - 1) // transform_size
         return [left[0] * inverse_size % MOD] + [
             left[transform_size - i] * inverse_size % MOD
             for i in range(1, transform_size >> 1)
@@ -1287,7 +1360,7 @@ def fps_compose(
             for i in range(0, full_size << 1, 2)
         ]
         _butterfly_inv(product)
-        inverse_size = pow(full_size, MOD - 2, MOD)
+        inverse_size = MOD - (MOD - 1) // full_size
         next_current = [0] * full_size
         for block in range(block_count << 1):
             offset = width * block
@@ -1351,7 +1424,7 @@ def fps_compositional_inverse(
         deg = len(f)
     if deg <= 1:
         return [0] * deg
-    inverse_linear = pow(f[1], MOD - 2, MOD)
+    inverse_linear = _inv998(f[1])
     result = [0, inverse_linear]
     length = 2
     while length < deg:
@@ -1466,7 +1539,7 @@ def online_convolution(
                 for i in range(size):
                     product[i] = product[i] * kernel[i] % MOD
                 _butterfly_inv(product)
-                inverse = pow(size, MOD - 2, MOD)
+                inverse = MOD - (MOD - 1) // size
             start = middle - left - 1
             limit = min(width - 1, len(product))
             for i in range(start, limit):
@@ -1857,12 +1930,12 @@ def _polynomial_divmod(
     if n < m:
         return [], dividend
     if m == 1:
-        inverse = pow(divisor[0], MOD - 2, MOD)
+        inverse = _inv998(divisor[0])
         return [value * inverse % MOD for value in dividend], []
     quotient_size = n - m + 1
     if min(m, quotient_size) <= 60:
         quotient = [0] * quotient_size
-        inverse_leading = pow(divisor[-1], MOD - 2, MOD)
+        inverse_leading = _inv998(divisor[-1])
         if not need_remainder and quotient_size < m:
             for i in range(quotient_size - 1, -1, -1):
                 value = dividend[i + m - 1] * inverse_leading % MOD
@@ -1935,7 +2008,7 @@ def polynomial_mod(
     if length == 1:
         return []
     if length == 2:
-        point = -b[0] * pow(b[1], MOD - 2, MOD) % MOD
+        point = -b[0] * _inv998(b[1]) % MOD
         value = polynomial_eval(a, point)
         return [value] if value else []
     return _polynomial_divmod(a, b, True)[1]
@@ -1989,7 +2062,7 @@ def _matrix_apply(
                 _butterfly(values)
                 transformed.append(values)
             m00, m01, m10, m11, x, y = transformed
-            inverse = pow(size, MOD - 2, MOD)
+            inverse = MOD - (MOD - 1) // size
             result = []
             for u, v in ((m00, m01), (m10, m11)):
                 values = [
@@ -2036,7 +2109,7 @@ def _matrix_mul(
             _butterfly(values)
             transformed.append(values)
         a, b, c, d, e, f, g, h = transformed
-        inverse = pow(size, MOD - 2, MOD)
+        inverse = MOD - (MOD - 1) // size
         result = []
         for u, v, w, z in (
             (a, e, b, g), (a, f, b, h),
@@ -2168,10 +2241,10 @@ def polynomial_gcd(
     if not a:
         if not b:
             return []
-        inverse = pow(b[-1], MOD - 2, MOD)
+        inverse = _inv998(b[-1])
         return [value * inverse % MOD for value in b]
     if not b:
-        inverse = pow(a[-1], MOD - 2, MOD)
+        inverse = _inv998(a[-1])
         return [value * inverse % MOD for value in a]
     if len(a) < len(b):
         a, b = b, a
@@ -2181,7 +2254,7 @@ def polynomial_gcd(
             a, b = _matrix_apply(matrix, a, b)
         else:
             a, b = b, polynomial_mod(a, b)
-    inverse = pow(a[-1], MOD - 2, MOD)
+    inverse = _inv998(a[-1])
     return [value * inverse % MOD for value in a]
 
 
@@ -2214,7 +2287,7 @@ def polynomial_inv_mod(
     gcd, transform = _full_gcd_transform(modulus, a)
     if len(gcd) != 1:
         return None
-    inverse = pow(gcd[0], MOD - 2, MOD)
+    inverse = _inv998(gcd[0])
     result = [
         value * inverse % MOD
         for value in transform[1]
@@ -2260,9 +2333,7 @@ def polynomial_taylor_shift(
     for i in range(2, n):
         factorial[i] = factorial[i - 1] * i % MOD
     inverse_factorial = [1] * n
-    inverse_factorial[-1] = pow(
-        factorial[-1], MOD - 2, MOD
-    )
+    inverse_factorial[-1] = _inv998(factorial[-1])
     for i in range(n - 1, 1, -1):
         inverse_factorial[i - 1] = (
             inverse_factorial[i] * i % MOD
@@ -2295,9 +2366,7 @@ def _shift_sampling_segment(
     for i in range(2, n):
         factorial[i] = factorial[i - 1] * i % MOD
     inverse_factorial = [1] * n
-    inverse_factorial[-1] = pow(
-        factorial[-1], MOD - 2, MOD
-    )
+    inverse_factorial[-1] = _inv998(factorial[-1])
     for i in range(n - 1, 1, -1):
         inverse_factorial[i - 1] = (
             inverse_factorial[i] * i % MOD
@@ -2321,7 +2390,7 @@ def _shift_sampling_segment(
         prefix[i + 1] = (
             prefix[i] * (base + i) % MOD
         )
-    inverse = pow(prefix[length], MOD - 2, MOD)
+    inverse = _inv998(prefix[length])
     reciprocals = [0] * length
     for i in range(length - 1, -1, -1):
         reciprocals[i] = inverse * prefix[i] % MOD
@@ -2340,7 +2409,7 @@ def _shift_sampling_segment(
             weighted[i] = weighted[i] * reciprocals_transform[i] % MOD
         _butterfly_inv(weighted)
         product = weighted
-        scale = pow(size, MOD - 2, MOD)
+        scale = MOD - (MOD - 1) // size
     falling = 1
     for i in range(n):
         falling = falling * (shift - i) % MOD
@@ -2925,7 +2994,7 @@ def lagrange_interpolation(
             result * (i - x) % MOD * i
             + values[i] * product % MOD * factorial
         ) % MOD
-    return result * pow(factorial * factorial % MOD, MOD - 2, MOD) % MOD
+    return result * _inv998(factorial * factorial % MOD) % MOD
 
 
 def polynomial_interpolation(
@@ -2965,7 +3034,7 @@ def polynomial_interpolation(
         prefix[i + 1] = (
             prefix[i] * denominators[i] % MOD
         )
-    inverse = pow(prefix[n], MOD - 2, MOD)
+    inverse = _inv998(prefix[n])
     weights = [0] * size
     for i in range(n - 1, -1, -1):
         weights[i] = (
@@ -3011,7 +3080,7 @@ def _multipoint_evaluation_geometric_nonzero(
     count: int,
 ) -> list[int]:
     n = len(polynomial)
-    inverse_ratio = pow(ratio, MOD - 2, MOD)
+    inverse_ratio = _inv998(ratio)
     left = [0] * n
     first_power = 1
     inverse_triangle = 1
@@ -3048,7 +3117,7 @@ def _multipoint_evaluation_geometric_nonzero(
             left[i] = left[i] * right[i] % MOD
         _butterfly_inv(left)
         product = left
-        inverse_triangle = pow(size, MOD - 2, MOD)
+        inverse_triangle = MOD - (MOD - 1) // size
 
     result = [0] * count
     inverse_power = 1
@@ -3136,7 +3205,7 @@ def polynomial_interpolation_geometric(
         return [values[0] % MOD]
     first %= MOD
     ratio %= MOD
-    inverse_ratio = pow(ratio, MOD - 2, MOD)
+    inverse_ratio = _inv998(ratio)
 
     ratio_powers = [1] * (n + 1)
     for i in range(1, n + 1):
@@ -3174,7 +3243,7 @@ def polynomial_interpolation_geometric(
         prefix[i + 1] = (
             prefix[i] * denominators[i] % MOD
         )
-    inverse = pow(prefix[n], MOD - 2, MOD)
+    inverse = _inv998(prefix[n])
     weights = [0] * n
     for i in range(n - 1, -1, -1):
         weights[i] = (
@@ -3193,9 +3262,7 @@ def polynomial_interpolation_geometric(
         first_power = first_power * first % MOD
 
     inverse_products = [1] * n
-    inverse_products[n - 1] = pow(
-        products[n - 1], MOD - 2, MOD
-    )
+    inverse_products[n - 1] = _inv998(products[n - 1])
     for i in range(n - 1, 0, -1):
         inverse_products[i - 1] = (
             inverse_products[i]
@@ -3243,7 +3310,7 @@ def _ntt_doubling(a: list[int]) -> None:
     size = len(a)
     upper = a.copy()
     _butterfly_inv(upper)
-    inverse = pow(size, MOD - 2, MOD)
+    inverse = MOD - (MOD - 1) // size
     root = pow(3, (MOD - 1) // (size << 1), MOD)
     power = inverse
     for i in range(size):
@@ -3269,7 +3336,7 @@ def _bostan_mori_convolution(
         p = product_p[k & 1::2]
         q = product_q[::2]
         k >>= 1
-    return p[0] * pow(q[0], MOD - 2, MOD) % MOD
+    return p[0] * _inv998(q[0]) % MOD
 
 
 def _bostan_mori_ntt(
@@ -3331,7 +3398,7 @@ def _bostan_mori_ntt(
 
     _butterfly_inv(p)
     _butterfly_inv(q)
-    inverse = pow(len(p), MOD - 2, MOD)
+    inverse = MOD - (MOD - 1) // len(p)
     for i in range(len(p)):
         p[i] = p[i] * inverse % MOD
         q[i] = q[i] * inverse % MOD
@@ -3368,7 +3435,7 @@ def bostan_mori(
     if not numerator:
         return 0
     if not k:
-        return numerator[0] * pow(denominator[0], MOD - 2, MOD) % MOD
+        return numerator[0] * _inv998(denominator[0]) % MOD
     if k < len(denominator):
         inverse = fps_inv(denominator, k + 1)
         result = 0
@@ -3465,7 +3532,7 @@ def berlekamp_massey(sequence: list[int]) -> list[int]:
         if degree * 2 <= index:
             degree = index + 1 - degree
             previous = old
-            inverse_discrepancy = pow(discrepancy, MOD - 2, MOD)
+            inverse_discrepancy = _inv998(discrepancy)
             shift = 1
         else:
             shift += 1
@@ -3511,7 +3578,7 @@ def _monic(polynomial: list[int]) -> list[int]:
     polynomial = _trim([value % MOD for value in polynomial])
     if not polynomial:
         return []
-    inverse = pow(polynomial[-1], MOD - 2, MOD)
+    inverse = _inv998(polynomial[-1])
     return [value * inverse % MOD for value in polynomial]
 
 def _pow_mod(base: list[int], exponent: int, modulus: list[int]) -> list[int]:
@@ -3757,8 +3824,8 @@ def power_projection(
             product_p = encoded_numerator
             _butterfly_inv(product_p)
             _butterfly_inv(product_q)
-            scale_p = pow(numerator_transform_size, MOD - 2, MOD)
-            scale_q = pow(size >> 1, MOD - 2, MOD)
+            scale_p = MOD - (MOD - 1) // numerator_transform_size
+            scale_q = MOD - (MOD - 1) // (size >> 1)
         rows = min(count, (max(0, numerator_size) + stride - 1) // stride)
         numerator = [0] * (rows * next_width)
         for row in range(rows):
@@ -3895,7 +3962,7 @@ def polynomial_extgcd(
     if swapped:
         a, b = b, a
     gcd, matrix = _full_gcd_transform(a, b)
-    inverse = pow(gcd[-1], MOD - 2, MOD)
+    inverse = _inv998(gcd[-1])
     gcd = [value * inverse % MOD for value in gcd]
     s = [value * inverse % MOD for value in matrix[0]]
     t = [value * inverse % MOD for value in matrix[1]]
@@ -4101,7 +4168,7 @@ def _fps_product_window(left, right, lo, hi):
         for i in range(size):
             x[i] = x[i] * y[i] % MOD
     _butterfly_inv(x)
-    inverse = pow(size, -1, MOD)
+    inverse = MOD - (MOD - 1) // size
     return [x[i] * inverse % MOD for i in range(begin, end)], start
 
 
@@ -5129,7 +5196,7 @@ def _matrix_window_ntt(left, right, lo, hi, stop, origin_left, origin_right, siz
     origin = origin_left + origin_right
     start = max(lo, origin)
     end = stop - origin
-    inverse = pow(size, -1, MOD)
+    inverse = MOD - (MOD - 1) // size
     result = []
     for row in transformed_left:
         output = []
@@ -5857,7 +5924,7 @@ class BostanMori:
             if k >= len(numerator):
                 return 0
             coefficient = numerator[k]
-            return coefficient * pow(denominator[0], MOD - 2, MOD) % MOD
+            return coefficient * _inv998(denominator[0]) % MOD
         if len(numerator) >= len(denominator):
             if len(numerator) > k + 1:
                 numerator = numerator[:k + 1]
