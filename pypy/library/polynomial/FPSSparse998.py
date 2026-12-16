@@ -38,6 +38,93 @@ def _mod_sqrt(value: int) -> int:
     return x if x < other else other
 
 
+def _inverses(n):
+    inverses = [1] * n
+    for i in range(2, n):
+        inverses[i] = -inverses[MOD % i] * (MOD // i) % MOD
+    return inverses
+
+
+def _propagate(result, degrees, values, weights=None, shift=0):
+    n = len(result)
+    budget = (n - shift) >> 8
+    for i in range(shift, n):
+        value = result[i]
+        if not value:
+            continue
+        budget -= 1
+        if budget < 0:
+            return False
+        value %= MOD
+        if weights is not None and i != shift:
+            value = value * pow(i - shift, -1, MOD) % MOD
+        result[i] = value
+        for j in range(len(degrees)):
+            k = i + degrees[j]
+            if k >= n:
+                break
+            if weights:
+                result[k] += (weights[j] - (k - shift) * values[j]) % MOD * value
+            else:
+                result[k] += values[j] * value
+    return True
+
+
+def _fill_series(result, degrees, values, inverses=None):
+    n = len(result)
+    count = len(degrees)
+    if count == 1:
+        degree = degrees[0]
+        factor = values[0]
+        if inverses is None:
+            for i in range(degree, n):
+                result[i] = (result[i] + factor * result[i - degree]) % MOD
+        else:
+            for i in range(degree, n):
+                result[i] = factor * result[i - degree] % MOD * inverses[i] % MOD
+        return result
+    for used in range(1, count + 1):
+        end = degrees[used] if used < count else n
+        for i in range(degrees[used - 1], end):
+            total = result[i]
+            j = 0
+            while j + 7 < used:
+                total = (
+                    total
+                    + values[j] * result[i - degrees[j]]
+                    + values[j + 1] * result[i - degrees[j + 1]]
+                    + values[j + 2] * result[i - degrees[j + 2]]
+                    + values[j + 3] * result[i - degrees[j + 3]]
+                    + values[j + 4] * result[i - degrees[j + 4]]
+                    + values[j + 5] * result[i - degrees[j + 5]]
+                    + values[j + 6] * result[i - degrees[j + 6]]
+                    + values[j + 7] * result[i - degrees[j + 7]]
+                ) % MOD
+                j += 8
+            while j + 1 < used:
+                total += values[j] * result[i - degrees[j]] + values[j + 1] * result[i - degrees[j + 1]]
+                j += 2
+            if j < used:
+                total += values[j] * result[i - degrees[j]]
+            if inverses is None:
+                result[i] = total % MOD
+            else:
+                result[i] = total % MOD * inverses[i] % MOD
+    return result
+
+
+def _negative_terms(terms, deg, factor):
+    degrees = []
+    values = []
+    for i in range(1, len(terms)):
+        d, v = terms[i]
+        if d >= deg:
+            break
+        degrees.append(d)
+        values.append(-v * factor % MOD)
+    return degrees, values
+
+
 def fps_inv_sparse(
     terms: list[tuple[int, int]],
     deg: int,
@@ -49,35 +136,23 @@ def fps_inv_sparse(
         deg >= 0.
 
     Time:
-        O(deg * K), where K is the number of nonconstant terms.
+        O(deg * (K + 1)), where K is the number of nonconstant terms.
 
     Space:
         O(deg + K).
     """
     if deg <= 0:
         return []
-    count = len(terms)
-    degrees = [0] * count
-    values = [0] * count
-    for i in range(count):
-        degree, value = terms[i]
-        degrees[i] = degree
-        values[i] = value
-
-    inverse_constant = pow(values[0], MOD - 2, MOD)
+    inverse = pow(terms[0][1], MOD - 2, MOD)
     result = [0] * deg
-    result[0] = inverse_constant
-    for i in range(1, deg):
-        total = 0
-        j = 1
-        while j < count:
-            degree = degrees[j]
-            if degree > i:
-                break
-            total += values[j] * result[i - degree]
-            j += 1
-        result[i] = -total % MOD * inverse_constant % MOD
-    return result
+    result[0] = inverse
+    degrees, values = _negative_terms(terms, deg, inverse)
+    if degrees and degrees[0] >= 32 and deg >= 256:
+        if _propagate(result, degrees, values):
+            return result
+        result = [0] * deg
+        result[0] = inverse
+    return _fill_series(result, degrees, values)
 
 
 def fps_div_sparse(
@@ -92,7 +167,7 @@ def fps_div_sparse(
         deg >= 0.
 
     Time:
-        O(deg * K), where K is the number of nonconstant denominator
+        O(deg * (K + 1)), where K is the number of nonconstant denominator
         terms.
 
     Space:
@@ -100,32 +175,12 @@ def fps_div_sparse(
     """
     if deg <= 0:
         return []
-    count = len(denominator)
-    degrees = [0] * count
-    values = [0] * count
-    for i in range(count):
-        degree, value = denominator[i]
-        degrees[i] = degree
-        values[i] = value
-
-    inverse_constant = pow(values[0], MOD - 2, MOD)
-    for i in range(1, count):
-        values[i] = values[i] * inverse_constant % MOD
-    size = min(len(numerator), deg)
+    inverse = pow(denominator[0][1], MOD - 2, MOD)
     result = [0] * deg
-    for i in range(size):
-        result[i] = numerator[i] * inverse_constant % MOD
-    for i in range(deg):
-        value = result[i] % MOD
-        result[i] = value
-        j = 1
-        while j < count:
-            index = i + degrees[j]
-            if index >= deg:
-                break
-            result[index] -= value * values[j]
-            j += 1
-    return result
+    for i in range(min(deg, len(numerator))):
+        result[i] = numerator[i] * inverse % MOD
+    degrees, values = _negative_terms(denominator, deg, inverse)
+    return _fill_series(result, degrees, values)
 
 
 def fps_log_sparse(
@@ -139,46 +194,31 @@ def fps_log_sparse(
         deg >= 0.
 
     Time:
-        O(deg * K), where K is the number of nonconstant terms.
+        O(deg * (K + 1)), where K is the number of nonconstant terms.
 
     Space:
         O(deg + K).
     """
     if deg <= 0:
         return []
-    count = len(terms)
-    degrees = [0] * count
-    values = [0] * count
-    for i in range(count):
-        degree, value = terms[i]
-        degrees[i] = degree
-        values[i] = value
-
-    inverses = [0] * deg
-    if deg > 1:
-        inverses[1] = 1
-        for i in range(2, deg):
-            inverses[i] = (
-                -inverses[MOD % i] * (MOD // i) % MOD
-            )
     result = [0] * deg
-    for i in range(deg - 1):
-        total = 0
-        j = 1
-        while j < count:
-            degree = degrees[j]
-            if degree > i:
-                break
-            total += (
-                values[j]
-                * result[i - degree + 1]
-            )
-            j += 1
-        value = -total
-        if j < count and degrees[j] == i + 1:
-            value += (i + 1) * values[j]
-        result[i + 1] = value % MOD
-    for i in range(1, deg):
+    degrees, values = _negative_terms(terms, deg, 1)
+    if not degrees:
+        return result
+    for d, v in zip(degrees, values):
+        result[d] = -d * v % MOD
+    if degrees[0] >= 32 and deg >= 256:
+        if _propagate(result, degrees, values):
+            for i in range(degrees[0], deg):
+                if result[i]:
+                    result[i] = result[i] * pow(i, -1, MOD) % MOD
+            return result
+        result = [0] * deg
+        for d, v in zip(degrees, values):
+            result[d] = -d * v % MOD
+    _fill_series(result, degrees, values)
+    inverses = _inverses(deg)
+    for i in range(degrees[0], deg):
         result[i] = result[i] * inverses[i] % MOD
     return result
 
@@ -196,40 +236,103 @@ def fps_exp_sparse(
         deg >= 0.
 
     Time:
-        O(deg * K).
+        O(deg * (K + 1)), where K is the number of terms.
 
     Space:
         O(deg + K).
     """
     if deg <= 0:
         return []
-    count = len(terms)
-    degrees = [0] * count
-    values = [0] * count
-    for i in range(count):
-        degree, value = terms[i]
-        degrees[i] = degree
-        values[i] = degree * value % MOD
-
-    inverses = [0] * deg
-    if deg > 1:
-        inverses[1] = 1
-        for i in range(2, deg):
-            inverses[i] = (
-                -inverses[MOD % i] * (MOD // i) % MOD
-            )
     result = [0] * deg
     result[0] = 1
-    for i in range(1, deg):
-        total = 0
-        j = 0
-        while j < count:
-            degree = degrees[j]
-            if degree > i:
-                break
-            total += values[j] * result[i - degree]
-            j += 1
-        result[i] = total % MOD * inverses[i] % MOD
+    degrees = []
+    values = []
+    for d, v in terms:
+        if d >= deg:
+            break
+        degrees.append(d)
+        values.append(d * v % MOD)
+    if not degrees:
+        return result
+    if degrees[0] >= 32 and deg >= 256:
+        if _propagate(result, degrees, values, ()):
+            return result
+        result = [0] * deg
+        result[0] = 1
+    return _fill_series(result, degrees, values, _inverses(deg))
+
+
+def _power_series(terms, exponent, deg, shift, constant):
+    n = deg - shift
+    result = [0] * deg
+    result[shift] = constant
+    leading, first = terms[0]
+    limit = min(deg, leading + n)
+    if len(terms) == 1 or terms[1][0] >= limit:
+        return result
+    inverse = pow(first, MOD - 2, MOD)
+    degrees = []
+    values = []
+    weights = []
+    for index in range(1, len(terms)):
+        d, v = terms[index]
+        if d >= limit:
+            break
+        d -= leading
+        v = v * inverse % MOD
+        degrees.append(d)
+        values.append(v)
+        weights.append((exponent + 1) * d % MOD * v % MOD)
+    if degrees[0] >= 32 and n >= 256:
+        if _propagate(result, degrees, values, weights, shift):
+            return result
+        result = [0] * deg
+        result[shift] = constant
+    inverses = _inverses(n)
+    count = len(degrees)
+    for used in range(1, count + 1):
+        end = degrees[used] if used < count else n
+        for i in range(shift + degrees[used - 1], shift + end):
+            total = weighted = 0
+            j = 0
+            while j + 7 < used:
+                u0 = result[i - degrees[j]]
+                u1 = result[i - degrees[j + 1]]
+                u2 = result[i - degrees[j + 2]]
+                u3 = result[i - degrees[j + 3]]
+                u4 = result[i - degrees[j + 4]]
+                u5 = result[i - degrees[j + 5]]
+                u6 = result[i - degrees[j + 6]]
+                u7 = result[i - degrees[j + 7]]
+                total = (
+                    total
+                    + values[j] * u0
+                    + values[j + 1] * u1
+                    + values[j + 2] * u2
+                    + values[j + 3] * u3
+                    + values[j + 4] * u4
+                    + values[j + 5] * u5
+                    + values[j + 6] * u6
+                    + values[j + 7] * u7
+                ) % MOD
+                weighted = (
+                    weighted
+                    + weights[j] * u0
+                    + weights[j + 1] * u1
+                    + weights[j + 2] * u2
+                    + weights[j + 3] * u3
+                    + weights[j + 4] * u4
+                    + weights[j + 5] * u5
+                    + weights[j + 6] * u6
+                    + weights[j + 7] * u7
+                ) % MOD
+                j += 8
+            while j < used:
+                value = result[i - degrees[j]]
+                total += values[j] * value
+                weighted += weights[j] * value
+                j += 1
+            result[i] = (weighted % MOD * inverses[i - shift] - total) % MOD
     return result
 
 
@@ -245,7 +348,7 @@ def fps_pow_sparse(
         deg >= 0.
 
     Time:
-        O(deg * K).
+        O(deg * (K + 1) + log(exponent + 1)), where K is the number of terms.
 
     Space:
         O(deg + K).
@@ -256,58 +359,31 @@ def fps_pow_sparse(
         return [1] + [0] * (deg - 1)
     if not terms:
         return [0] * deg
-
-    leading = terms[0][0]
-    shift = leading * exponent
+    shift = terms[0][0] * exponent
     if shift >= deg:
         return [0] * deg
-    inner_deg = deg - shift
-    count = len(terms)
-    degrees = [0] * (count - 1)
-    values = [0] * (count - 1)
-    weights = [0] * (count - 1)
-    used = 0
-    constant = terms[0][1]
-    inverse_constant = pow(constant, MOD - 2, MOD)
-    exponent_mod = exponent % MOD
-    multiplier = exponent_mod + 1
-    for i in range(1, count):
-        degree, value = terms[i]
-        degree -= leading
-        if degree >= inner_deg:
-            break
-        degrees[used] = degree
-        values[used] = value * inverse_constant % MOD
-        weights[used] = multiplier * degree % MOD
-        used += 1
-
-    inverses = [1] * inner_deg
-    if inner_deg > 1:
-        for i in range(2, inner_deg):
-            inverses[i] = (
-                -inverses[MOD % i] * (MOD // i) % MOD
-            )
-    result = [0] * inner_deg
-    result[0] = pow(constant, exponent, MOD)
-    for i in range(1, inner_deg):
-        total = 0
-        j = 0
-        while j < used:
-            degree = degrees[j]
-            if degree > i:
+    if exponent == 1:
+        result = [0] * deg
+        for d, v in terms:
+            if d >= deg:
                 break
-            total += (
-                values[j]
-                * result[i - degree]
-                % MOD
-                * (weights[j] - i)
-                % MOD
-            )
-            j += 1
-        result[i] = total * inverses[i] % MOD
-    if shift:
-        return [0] * shift + result
-    return result
+            result[d] = v
+        return result
+    if exponent == 2:
+        result = [0] * deg
+        for j, (d, v) in enumerate(terms):
+            if 2 * d >= deg:
+                break
+            result[d * 2] = (result[d * 2] + v * v) % MOD
+            twice = v * 2
+            for k in range(j + 1, len(terms)):
+                e, x = terms[k]
+                if d + e >= deg:
+                    break
+                result[d + e] = (result[d + e] + twice * x) % MOD
+        return result
+    constant = pow(terms[0][1], exponent, MOD)
+    return _power_series(terms, exponent % MOD, deg, shift, constant)
 
 
 def fps_sqrt_sparse(
@@ -324,65 +400,19 @@ def fps_sqrt_sparse(
         deg >= 0.
 
     Time:
-        O(deg * K + log(MOD)).
+        O(deg * (K + 1) + log(MOD)), where K is the number of terms.
 
     Space:
         O(deg + K).
     """
     if deg <= 0:
         return []
-    if not terms:
+    if not terms or terms[0][0] >= deg:
         return [0] * deg
-    leading = terms[0][0]
-    if leading >= deg:
-        return [0] * deg
+    leading, value = terms[0]
     if leading & 1:
         return None
-    shift = leading >> 1
-    inner_deg = deg - shift
-    count = len(terms)
-    degrees = [0] * (count - 1)
-    values = [0] * (count - 1)
-    weights = [0] * (count - 1)
-    constant = terms[0][1]
-    inverse_constant = pow(constant, MOD - 2, MOD)
-    multiplier = _INV2 + 1
-    used = 0
-    for i in range(1, count):
-        degree, value = terms[i]
-        degree -= leading
-        if degree >= inner_deg:
-            break
-        degrees[used] = degree
-        values[used] = value * inverse_constant % MOD
-        weights[used] = multiplier * degree % MOD
-        used += 1
-
-    root = _mod_sqrt(constant)
+    root = _mod_sqrt(value)
     if root < 0:
         return None
-    inverses = [1] * inner_deg
-    if inner_deg > 1:
-        for i in range(2, inner_deg):
-            inverses[i] = (
-                -inverses[MOD % i] * (MOD // i) % MOD
-            )
-    result = [0] * inner_deg
-    result[0] = root
-    for i in range(1, inner_deg):
-        total = 0
-        j = 0
-        while j < used:
-            degree = degrees[j]
-            if degree > i:
-                break
-            total += (
-                values[j]
-                * result[i - degree]
-                % MOD
-                * (weights[j] - i)
-                % MOD
-            )
-            j += 1
-        result[i] = total * inverses[i] % MOD
-    return [0] * shift + result
+    return _power_series(terms, _INV2, deg, leading >> 1, root)
