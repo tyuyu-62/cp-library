@@ -1,6 +1,7 @@
 # Library: https://github.com/tyuyu-62/cp-library
-from bisect import bisect_left, bisect_right
 from math import sqrt
+
+
 def isqrt(x):
     y = int(sqrt(x))
     while (y + 1) * (y + 1) <= x:
@@ -9,8 +10,41 @@ def isqrt(x):
         y -= 1
     return y
 
+
+def _bucket_left(a, x):
+    n = len(a)
+    if n <= 16:
+        i = 0
+        while i < n and a[i] < x:
+            i += 1
+        return i
+    i = 0
+    while n > 1:
+        step = n >> 1
+        i += (a[i + step - 1] < x) * step
+        n -= step
+    return i + (a[i] < x)
+
+
+def _bucket_right(a, x):
+    n = len(a)
+    if n <= 16:
+        i = 0
+        while i < n and not x < a[i]:
+            i += 1
+        return i
+    i = 0
+    while n > 1:
+        step = n >> 1
+        i += (not x < a[i + step - 1]) * step
+        n -= step
+    return i + (not x < a[i])
+
+
 class SortedSet:
     """Sorted set based on square-root decomposition.
+
+    B is the number of buckets, and L is the largest bucket size.
 
     Args:
         a: Initial elements.
@@ -26,14 +60,20 @@ class SortedSet:
         O(N).
     """
 
-    BUCKET_RATIO = 16
-    SPLIT_RATIO = 24
+    BUCKET_RATIO = 4
+    SPLIT_RATIO = 8
 
     def __init__(self, a=[]) -> None:
         """Build a sorted set from a.
 
+        Constraints:
+            The elements of a are totally ordered.
+
         Time:
             O(N) if a is sorted and unique, otherwise O(N log N).
+
+        Space:
+            O(N) including the input copy.
         """
         a = list(a)
         n = len(a)
@@ -62,11 +102,16 @@ class SortedSet:
                 if not a or a[-1] != x:
                     a.append(x)
         n = self.size = len(a)
-        num_bucket = isqrt((n - 1) // self.BUCKET_RATIO) + 1 if n else 0
+        if n <= self.SPLIT_RATIO:
+            num_bucket = int(n > 0)
+        else:
+            num_bucket = isqrt((n - 1) // self.BUCKET_RATIO) + 1
         self.a = [
             a[n * i // num_bucket:n * (i + 1) // num_bucket]
             for i in range(num_bucket)
         ]
+        self._maxes = [bucket[-1] for bucket in self.a]
+        self._bit = None
 
     def __iter__(self):
         """Iterate over the elements in ascending order.
@@ -121,162 +166,300 @@ class SortedSet:
         s = str(list(self))
         return "{" + s[1:len(s) - 1] + "}"
 
+    def _build_index(self):
+        bit = [0] + [len(bucket) for bucket in self.a]
+        for i in range(1, len(bit)):
+            parent = i + (i & -i)
+            if parent < len(bit):
+                bit[parent] += bit[i]
+        self._bit = bit
+        return bit
+
+    def _update(self, b, delta):
+        bit = self._bit
+        if bit is not None:
+            b += 1
+            while b < len(bit):
+                bit[b] += delta
+                b += b & -b
+
+    def _prefix(self, b):
+        if len(self.a) <= 32:
+            total = 0
+            for j in range(b):
+                total += len(self.a[j])
+            return total
+        bit = self._bit
+        if bit is None:
+            bit = self._build_index()
+        total = 0
+        while b:
+            total += bit[b]
+            b &= b - 1
+        return total
+
+    def _locate(self, i):
+        if i < 0:
+            i += self.size
+        if i < 0 or i >= self.size:
+            raise IndexError
+        if i == 0:
+            return 0, 0
+        if i == self.size - 1:
+            return len(self.a) - 1, -1
+        if len(self.a) <= 32:
+            b = 0
+            while i >= len(self.a[b]):
+                i -= len(self.a[b])
+                b += 1
+            return b, i
+        bit = self._bit
+        if bit is None:
+            bit = self._build_index()
+        b = 0
+        step = 1 << (len(self.a).bit_length() - 1)
+        while step:
+            j = b + step
+            if j < len(bit):
+                count = bit[j]
+                take = count <= i
+                i -= count * take
+                b += step * take
+            step >>= 1
+        return b, i
+
     def _position(self, x):
-        for i, a in enumerate(self.a):
-            if x <= a[-1]:
-                break
-        return (a, i, bisect_left(a, x))
+        b = _bucket_left(self._maxes, x)
+        if b == len(self.a):
+            bucket = self.a[-1]
+            return bucket, b - 1, len(bucket)
+        bucket = self.a[b]
+        return bucket, b, _bucket_left(bucket, x)
 
     def __contains__(self, x) -> bool:
         """Return whether x is contained.
 
+        Constraints:
+            x is comparable to all stored elements.
+
         Time:
-            O(sqrt(N)).
+            O(log(N + 1)).
+
+        Space:
+            O(1) auxiliary space.
         """
-        if self.size == 0:
+        b = _bucket_left(self._maxes, x)
+        if b == len(self.a):
             return False
-        a, _, i = self._position(x)
-        return i != len(a) and a[i] == x
+        bucket = self.a[b]
+        return bucket[_bucket_left(bucket, x)] == x
 
     def add(self, x) -> bool:
         """Add x and return whether it was newly added.
 
+        Constraints:
+            x is comparable to all stored elements.
+
         Time:
-            O(sqrt(N)).
+            O(L + B) in the worst case.
+
+        Space:
+            O(L + B) including split storage.
         """
-        if self.size == 0:
+        if not self.size:
             self.a = [[x]]
+            self._maxes = [x]
             self.size = 1
+            self._bit = None
             return True
-        a, b, i = self._position(x)
-        if i != len(a) and a[i] == x:
+        bucket, b, i = self._position(x)
+        if i < len(bucket) and bucket[i] == x:
             return False
-        a.insert(i, x)
+        bucket.insert(i, x)
         self.size += 1
-        if len(a) > len(self.a) * self.SPLIT_RATIO:
-            mid = len(a) >> 1
-            self.a[b:b + 1] = [a[:mid], a[mid:]]
+        if len(bucket) > len(self.a) * self.SPLIT_RATIO:
+            mid = len(bucket) >> 1
+            self.a[b:b + 1] = [bucket[:mid], bucket[mid:]]
+            self._maxes[b:b + 1] = [bucket[mid - 1], bucket[-1]]
+            self._bit = None
+        else:
+            self._maxes[b] = bucket[-1]
+            self._update(b, 1)
         return True
 
-    def _pop(self, a, b: int, i: int):
-        ans = a.pop(i)
+    def _pop(self, bucket, b, i):
+        value = bucket.pop(i)
         self.size -= 1
-        if not a:
+        if bucket:
+            self._maxes[b] = bucket[-1]
+            self._update(b, -1)
+        else:
             del self.a[b]
-        return ans
+            del self._maxes[b]
+            self._bit = None
+        return value
 
     def discard(self, x) -> bool:
         """Discard x and return whether it was contained.
 
+        Constraints:
+            x is comparable to all stored elements.
+
         Time:
-            O(sqrt(N)).
+            O(L + B) in the worst case.
+
+        Space:
+            O(1) auxiliary space.
         """
-        if self.size == 0:
+        b = _bucket_left(self._maxes, x)
+        if b == len(self.a):
             return False
-        a, b, i = self._position(x)
-        if i == len(a) or a[i] != x:
+        bucket = self.a[b]
+        i = _bucket_left(bucket, x)
+        if bucket[i] != x:
             return False
-        self._pop(a, b, i)
+        self._pop(bucket, b, i)
         return True
 
     def lt(self, x):
         """Return the largest element less than x, or None.
 
+        Constraints:
+            x is comparable to all stored elements.
+
         Time:
-            O(sqrt(N)).
+            O(log(N + 1)).
+
+        Space:
+            O(1) auxiliary space.
         """
-        for a in reversed(self.a):
-            if a[0] < x:
-                return a[bisect_left(a, x) - 1]
+        b = _bucket_left(self._maxes, x)
+        if b < len(self.a):
+            bucket = self.a[b]
+            i = _bucket_left(bucket, x)
+            if i:
+                return bucket[i - 1]
+        if b:
+            return self._maxes[b - 1]
 
     def le(self, x):
         """Return the largest element less than or equal to x, or None.
 
+        Constraints:
+            x is comparable to all stored elements.
+
         Time:
-            O(sqrt(N)).
+            O(log(N + 1)).
+
+        Space:
+            O(1) auxiliary space.
         """
-        for a in reversed(self.a):
-            if a[0] <= x:
-                return a[bisect_right(a, x) - 1]
+        b = _bucket_right(self._maxes, x)
+        if b < len(self.a):
+            bucket = self.a[b]
+            i = _bucket_right(bucket, x)
+            if i:
+                return bucket[i - 1]
+        if b:
+            return self._maxes[b - 1]
 
     def gt(self, x):
         """Return the smallest element greater than x, or None.
 
+        Constraints:
+            x is comparable to all stored elements.
+
         Time:
-            O(sqrt(N)).
+            O(log(N + 1)).
+
+        Space:
+            O(1) auxiliary space.
         """
-        for a in self.a:
-            if a[-1] > x:
-                return a[bisect_right(a, x)]
+        b = _bucket_right(self._maxes, x)
+        if b < len(self.a):
+            bucket = self.a[b]
+            return bucket[_bucket_right(bucket, x)]
 
     def ge(self, x):
         """Return the smallest element greater than or equal to x, or None.
 
+        Constraints:
+            x is comparable to all stored elements.
+
         Time:
-            O(sqrt(N)).
+            O(log(N + 1)).
+
+        Space:
+            O(1) auxiliary space.
         """
-        for a in self.a:
-            if a[-1] >= x:
-                return a[bisect_left(a, x)]
+        b = _bucket_left(self._maxes, x)
+        if b < len(self.a):
+            bucket = self.a[b]
+            return bucket[_bucket_left(bucket, x)]
 
     def __getitem__(self, i: int):
         """Return the i-th element.
 
+        Constraints:
+            -N <= i < N.
+
         Time:
-            O(sqrt(N)).
+            O(log(N + 1)), plus O(B) for the first rank lookup after
+            construction, a bucket split or a bucket removal.
+
+        Space:
+            O(B) for the cached index.
         """
-        if i < 0:
-            for a in reversed(self.a):
-                i += len(a)
-                if i >= 0:
-                    return a[i]
-        else:
-            for a in self.a:
-                if i < len(a):
-                    return a[i]
-                i -= len(a)
-        raise IndexError
+        b, i = self._locate(i)
+        return self.a[b][i]
 
     def pop(self, i: int = -1):
         """Remove and return the i-th element.
 
+        Constraints:
+            -N <= i < N.
+
         Time:
-            O(sqrt(N)).
+            O(L + B) in the worst case.
+
+        Space:
+            O(B) for the cached index.
         """
-        if i < 0:
-            for b, a in enumerate(reversed(self.a)):
-                i += len(a)
-                if i >= 0:
-                    return self._pop(a, ~b, i)
-        else:
-            for b, a in enumerate(self.a):
-                if i < len(a):
-                    return self._pop(a, b, i)
-                i -= len(a)
-        raise IndexError
+        b, i = self._locate(i)
+        return self._pop(self.a[b], b, i)
 
     def index(self, x) -> int:
         """Return the number of elements less than x.
 
+        Constraints:
+            x is comparable to all stored elements.
+
         Time:
-            O(sqrt(N)).
+            O(log(N + 1)), plus O(B) for the first rank lookup after
+            construction, a bucket split or a bucket removal.
+
+        Space:
+            O(B) for the cached index.
         """
-        ans = 0
-        for a in self.a:
-            if a[-1] >= x:
-                return ans + bisect_left(a, x)
-            ans += len(a)
-        return ans
+        b = _bucket_left(self._maxes, x)
+        if b == len(self.a):
+            return self.size
+        return self._prefix(b) + _bucket_left(self.a[b], x)
 
     def index_right(self, x) -> int:
         """Return the number of elements less than or equal to x.
 
+        Constraints:
+            x is comparable to all stored elements.
+
         Time:
-            O(sqrt(N)).
+            O(log(N + 1)), plus O(B) for the first rank lookup after
+            construction, a bucket split or a bucket removal.
+
+        Space:
+            O(B) for the cached index.
         """
-        ans = 0
-        for a in self.a:
-            if a[-1] > x:
-                return ans + bisect_right(a, x)
-            ans += len(a)
-        return ans
+        b = _bucket_right(self._maxes, x)
+        if b == len(self.a):
+            return self.size
+        return self._prefix(b) + _bucket_right(self.a[b], x)

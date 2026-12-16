@@ -38,36 +38,45 @@ class UnionFind:
     def leader(self, x: int) -> int:
         """Return the representative of the set containing x.
 
+        Constraints:
+            0 <= x < N.
+
         Time:
             Amortized O(alpha(N)).
+
+        Space:
+            O(1).
         """
         parent = self._parent
-        root = x
-        while parent[root] >= 0:
-            root = parent[root]
-        while parent[x] >= 0:
-            parent[x], x = root, parent[x]
-        return root
+        p = parent[x]
+        if p < 0:
+            return x
+        while parent[p] >= 0:
+            grandparent = parent[p]
+            parent[x] = grandparent
+            x = grandparent
+            p = parent[x]
+            if p < 0:
+                return x
+        return p
 
     def union(self, x: int, y: int) -> bool:
         """Merge the sets containing x and y.
 
         Return whether two different sets were merged.
 
+        Constraints:
+            0 <= x, y < N.
+
         Time:
             Amortized O(alpha(N)).
+
+        Space:
+            O(1).
         """
         parent = self._parent
-        while parent[x] >= 0:
-            p = parent[x]
-            if parent[p] >= 0:
-                parent[x] = parent[p]
-            x = p
-        while parent[y] >= 0:
-            p = parent[y]
-            if parent[p] >= 0:
-                parent[y] = parent[p]
-            y = p
+        x = self.leader(x)
+        y = self.leader(y)
         if x == y:
             return False
         if parent[x] > parent[y]:
@@ -82,35 +91,30 @@ class UnionFind:
     def size(self, x: int) -> int:
         """Return the size of the set containing x.
 
+        Constraints:
+            0 <= x < N.
+
         Time:
             Amortized O(alpha(N)).
+
+        Space:
+            O(1).
         """
-        parent = self._parent
-        while parent[x] >= 0:
-            p = parent[x]
-            if parent[p] >= 0:
-                parent[x] = parent[p]
-            x = p
-        return -parent[x]
+        return -self._parent[self.leader(x)]
 
     def same(self, x: int, y: int) -> bool:
         """Return whether x and y belong to the same set.
 
+        Constraints:
+            0 <= x, y < N.
+
         Time:
             Amortized O(alpha(N)).
+
+        Space:
+            O(1).
         """
-        parent = self._parent
-        while parent[x] >= 0:
-            p = parent[x]
-            if parent[p] >= 0:
-                parent[x] = parent[p]
-            x = p
-        while parent[y] >= 0:
-            p = parent[y]
-            if parent[p] >= 0:
-                parent[y] = parent[p]
-            y = p
-        return x == y
+        return self.leader(x) == self.leader(y)
 
     def members(self, x: int) -> list[int]:
         """Return the members of the set containing x.
