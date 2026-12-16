@@ -2,58 +2,162 @@
 """Set power series operations by subset convolution."""
 
 
-def _ranks(size: int) -> list[int]:
-    result = [0] * size
+_LOW_BITS = 6
+_BLOCK = 1 << _LOW_BITS
+
+
+def _rank_offsets(size):
+    count = max(1, size // _BLOCK)
+    width = min(size.bit_length(), _LOW_BITS + 1)
+    offsets = [0] * (count + 1)
+    for high in range(count):
+        offsets[high + 1] = offsets[high] + (high.bit_count() + width) * _BLOCK
+    return offsets
+
+
+def _ranked_zeta(values, offsets, mod):
+    block = _BLOCK
+    count = len(offsets) - 1
+    width = min(len(values), block)
+    data = [0] * offsets[-1]
+    for high in range(count):
+        first_mask = high * block
+        begin = offsets[high] + high.bit_count() * block
+        for low in range(width):
+            index = begin + low.bit_count() * block + low
+            data[index] = values[first_mask + low] % mod
+        end = offsets[high + 1] - block
+        bit = 1
+        while bit < width:
+            index = begin + bit
+            while index < end:
+                data[index] += data[index - bit]
+                index = (index + 1) | bit
+            bit <<= 1
     bit = 1
-    while bit < size:
-        for mask in range(bit):
-            result[mask | bit] = result[mask] + 1
+    while bit < count:
+        for base in range(0, count, bit << 1):
+            low = base.bit_count() * block
+            for high in range(base, base + bit):
+                start = offsets[high]
+                span = offsets[high + bit] - start
+                for i in range(start + low, offsets[high + 1]):
+                    data[i + span] += data[i]
         bit <<= 1
+    for i in range(len(data)):
+        data[i] %= mod
+    return data
+
+
+def _ranked_extract(data, offsets, size, mod):
+    block = _BLOCK
+    count = size // block
+    bit = count >> 1
+    while bit:
+        for base in range(0, count, bit << 1):
+            limit = (base.bit_count() + bit.bit_length() + _LOW_BITS + 1) * block
+            for high in range(base, base + bit):
+                start = offsets[high]
+                span = offsets[high + bit] - start
+                begin = start + (high.bit_count() + 1) * block
+                for i in range(begin, start + limit):
+                    data[i + span] -= data[i]
+        bit >>= 1
+    result = [0] * size
+    for high in range(count):
+        begin = offsets[high] + high.bit_count() * block
+        end = begin + (_LOW_BITS + 1) * block
+        bit = 1
+        while bit < block:
+            index = begin + block + bit
+            while index < end:
+                data[index] -= data[index - bit]
+                index = (index + 1) | bit
+            bit <<= 1
+        for low in range(block):
+            result[high * block + low] = data[begin + low.bit_count() * block + low] % mod
     return result
 
 
-def _ranked_zeta_pair(first, second, ranks, mod):
+def _accumulate(left, right, out, a, b, count, width, mod):
+    block = _BLOCK
+    while count >= 4:
+        a1 = a - block
+        b1 = b + block
+        a2 = a1 - block
+        b2 = b1 + block
+        a3 = a2 - block
+        b3 = b2 + block
+        for i in range(width):
+            left[out + i] = (
+                left[out + i] + left[a + i] * right[b + i]
+                + left[a1 + i] * right[b1 + i]
+                + left[a2 + i] * right[b2 + i]
+                + left[a3 + i] * right[b3 + i]
+            ) % mod
+        a -= block * 4
+        b += block * 4
+        count -= 4
+    if count >= 2:
+        a1 = a - block
+        b1 = b + block
+        for i in range(width):
+            left[out + i] = (
+                left[out + i] + left[a + i] * right[b + i]
+                + left[a1 + i] * right[b1 + i]
+            ) % mod
+        a -= block * 2
+        b += block * 2
+        count -= 2
+    if count:
+        for i in range(width):
+            left[out + i] = (
+                left[out + i] + left[a + i] * right[b + i]
+            ) % mod
+
+
+def _ranked_subset(first, second, mod, divide):
     size = len(first)
-    log_size = size.bit_length() - 1
-    total = (log_size + 1) * size
-    left = [0] * total
-    right = [0] * total
-    for mask in range(size):
-        index = ranks[mask] * size + mask
-        left[index] = first[mask] % mod
-        right[index] = second[mask] % mod
-    for degree in range(log_size + 1):
-        begin = degree * size + (1 << degree) - 1
-        end = (degree + 1) * size
-        bit = 1
-        while bit < size:
-            mask = begin | bit
-            while mask < end:
-                source = mask ^ bit
-                left[mask] += left[source]
-                right[mask] += right[source]
-                mask = (mask + 1) | bit
-            bit <<= 1
-    for index in range(total):
-        left[index] %= mod
-        right[index] %= mod
-    return left, right
-
-
-def _ranked_extract(ranked, ranks, mod):
-    size = len(ranks)
-    log_size = size.bit_length() - 1
-    for degree in range(log_size + 1):
-        begin = degree * size
-        end = begin + size - (1 << (log_size - degree)) + 1
-        bit = 1
-        while bit < size:
-            mask = begin | bit
-            while mask < end:
-                ranked[mask] -= ranked[mask ^ bit]
-                mask = (mask + 1) | bit
-            bit <<= 1
-    return [ranked[ranks[mask] * size + mask] % mod for mask in range(size)]
+    block = _BLOCK
+    n = size.bit_length() - 1
+    count = size // block
+    offsets = _rank_offsets(size)
+    left = _ranked_zeta(first, offsets, mod)
+    if divide:
+        right = _ranked_zeta([-value for value in second], offsets, mod)
+    elif first is second:
+        right = left.copy()
+    else:
+        right = _ranked_zeta(second, offsets, mod)
+    starts = [0] * count
+    for high in range(count - 1, -1, -1):
+        start = offsets[high]
+        rank = high.bit_count()
+        last = rank + _LOW_BITS
+        pos = len(left) - offsets[count - high] - rank * block
+        starts[high] = pos
+        begin = pos + (last + 1) * block
+        left[pos:begin] = left[start:offsets[high + 1]]
+        left[begin:pos + (n + 1) * block] = [0] * ((n - last) * block)
+        if divide:
+            degrees = range(1, n + 1)
+        else:
+            degrees = range(min(2 * last, n), rank - 1, -1)
+        for d in degrees:
+            out = pos + d * block
+            if divide:
+                j = 1
+            elif d <= last:
+                for i in range(block):
+                    left[out + i] = left[out + i] * right[start + i] % mod
+                j = 1
+            else:
+                j = d - last
+            _accumulate(
+                left, right, out, out - j * block, start + j * block,
+                min(d, last) - j + 1, block, mod,
+            )
+    return _ranked_extract(left, starts, size, mod)
 
 
 def _subset_convolution_naive(first, second, mod):
@@ -118,42 +222,7 @@ def subset_convolution(first, second, mod: int = 998244353) -> list[int]:
         return result
     if size <= 4096:
         return _subset_convolution_naive(first, second, mod)
-    log_size = size.bit_length() - 1
-    ranks = _ranks(size)
-    left, right = _ranked_zeta_pair(first, second, ranks, mod)
-    for degree in range(log_size, -1, -1):
-        offset = degree * size
-        limit = size - (1 << (log_size - degree)) + 1
-        for mask in range(limit):
-            left[offset + mask] = left[offset + mask] * right[mask] % mod
-        left_degree = 0
-        while left_degree + 3 < degree:
-            a0 = left_degree * size
-            a1 = a0 + size
-            a2 = a1 + size
-            a3 = a2 + size
-            b0 = (degree - left_degree) * size
-            b1 = b0 - size
-            b2 = b1 - size
-            b3 = b2 - size
-            begin = (1 << max(left_degree, degree - left_degree - 3)) - 1
-            for mask in range(begin, limit):
-                left[offset + mask] += (
-                    left[a0 + mask] * right[b0 + mask]
-                    + left[a1 + mask] * right[b1 + mask]
-                    + left[a2 + mask] * right[b2 + mask]
-                    + left[a3 + mask] * right[b3 + mask]
-                ) % mod
-            left_degree += 4
-        while left_degree < degree:
-            right_degree = degree - left_degree
-            a = left_degree * size
-            b = right_degree * size
-            begin = (1 << max(left_degree, right_degree)) - 1
-            for mask in range(begin, limit):
-                left[offset + mask] += left[a + mask] * right[b + mask] % mod
-            left_degree += 1
-    return _ranked_extract(left, ranks, mod)
+    return _ranked_subset(first, second, mod, False)
 
 
 def _subset_divide(first, second, mod):
@@ -168,19 +237,7 @@ def _subset_divide(first, second, mod):
                 submask = (submask - 1) & mask
             result[mask] = value % mod
         return result
-    log_size = size.bit_length() - 1
-    ranks = _ranks(size)
-    left, right = _ranked_zeta_pair(first, second, ranks, mod)
-    for degree in range(log_size + 1):
-        offset = degree * size
-        for right_degree in range(1, degree + 1):
-            a = (degree - right_degree) * size
-            b = right_degree * size
-            for mask in range((1 << right_degree) - 1, size):
-                left[offset + mask] -= left[a + mask] * right[b + mask] % mod
-        for mask in range(size):
-            left[offset + mask] %= mod
-    return _ranked_extract(left, ranks, mod)
+    return _ranked_subset(first, second, mod, True)
 
 
 def _set_power_series_from_derivatives(derivatives, series, mod):
@@ -194,7 +251,7 @@ def _set_power_series_from_derivatives(derivatives, series, mod):
         result[0] = derivatives[0]
         return result
     log_size = size.bit_length() - 1
-    if size < 65536:
+    if size < 16384:
         values = [[value] for value in derivatives]
         block_size = 1
         for bit in range(log_size):
@@ -208,77 +265,54 @@ def _set_power_series_from_derivatives(derivatives, series, mod):
                     )
             block_size <<= 1
         return values[0]
-    ranks = _ranks(size)
+    block = _BLOCK
+    stride = (log_size + 1) * block
     blocks = []
-    block_size = 1
-    for bit_index in range(log_size):
-        ranked = [0] * ((bit_index + 1) * block_size)
-        for mask in range(block_size):
-            ranked[ranks[mask] * block_size + mask] = series[block_size + mask] % mod
-        for degree in range(bit_index + 1):
-            begin = degree * block_size + (1 << degree) - 1
-            end = (degree + 1) * block_size
-            bit = 1
-            while bit < block_size:
-                mask = begin | bit
-                while mask < end:
-                    ranked[mask] += ranked[mask ^ bit]
-                    mask = (mask + 1) | bit
-                bit <<= 1
-        for index in range(len(ranked)):
-            ranked[index] %= mod
-        blocks.append(ranked)
-        block_size <<= 1
-    result = [0] * ((log_size + 1) * size)
+    for level in range(log_size):
+        length = 1 << level
+        offsets = _rank_offsets(length)
+        ranked = _ranked_zeta(series[length:length * 2], offsets, mod)
+        blocks.append((ranked, offsets))
     start = log_size - count
-    for mask in range(1 << start):
-        result[mask] = derivatives[-1]
+    result = [0] * ((log_size + 1) * size)
+    positions = list(range(0, len(result), stride))
+    constant = [derivatives[-1]] * block
+    for pos in range(0, (1 << start) * (log_size + 1), stride):
+        result[pos:pos + block] = constant
     for stage in range(start + 1, log_size + 1):
-        for bit_index in range(stage - 1, -1, -1):
-            block_size = 1 << bit_index
-            ranked = blocks[bit_index]
-            for degree in range(bit_index + 1):
-                offset = (degree + 1) * size + block_size
-                b = degree * block_size
-                for mask in range(block_size):
-                    result[offset + mask] = result[mask] * ranked[b + mask] % mod
-                left_degree = 1
-                while left_degree + 3 <= degree:
-                    a0 = left_degree * size
-                    a1 = a0 + size
-                    a2 = a1 + size
-                    a3 = a2 + size
-                    b0 = (degree - left_degree) * block_size
-                    b1 = b0 - block_size
-                    b2 = b1 - block_size
-                    b3 = b2 - block_size
-                    for mask in range(block_size):
-                        result[offset + mask] = (
-                            result[offset + mask]
-                            + result[a0 + mask] * ranked[b0 + mask]
-                            + result[a1 + mask] * ranked[b1 + mask]
-                            + result[a2 + mask] * ranked[b2 + mask]
-                            + result[a3 + mask] * ranked[b3 + mask]
-                        ) % mod
-                    left_degree += 4
-                while left_degree <= degree:
-                    a = left_degree * size
-                    b = (degree - left_degree) * block_size
-                    for mask in range(block_size):
-                        result[offset + mask] = (
-                            result[offset + mask] + result[a + mask] * ranked[b + mask]
-                        ) % mod
-                    left_degree += 1
-        for bit_index in range(stage):
-            bit = 1 << bit_index
-            for degree in range(bit_index + 1):
-                offset = degree * size
-                for mask in range(offset, offset + bit):
-                    result[mask + bit] = (result[mask + bit] + result[mask]) % mod
-        constant = derivatives[log_size - stage]
-        for mask in range(1 << stage):
-            result[mask] = constant
-    return _ranked_extract(result, ranks, mod)
+        for level in range(stage - 1, -1, -1):
+            length = 1 << level
+            ranked, offsets = blocks[level]
+            width = min(length, block)
+            shift = length if length < block else length * (log_size + 1)
+            for high in range(len(offsets) - 1):
+                left = positions[high]
+                right = offsets[high]
+                last = high.bit_count() + _LOW_BITS
+                for d in range(level + 1):
+                    a = left + d * block
+                    out = a + shift + block
+                    for i in range(width):
+                        result[out + i] = result[a + i] * ranked[right + i] % mod
+                    _accumulate(
+                        result, ranked, out, a - block, right + block,
+                        min(d, last), width, mod,
+                    )
+        for level in range(1, min(stage, _LOW_BITS)):
+            length = 1 << level
+            for d in range(1, level + 1):
+                for i in range(d * block, d * block + length):
+                    result[i + length] = (result[i + length] + result[i]) % mod
+        for level in range(_LOW_BITS, stage):
+            length = 1 << level
+            shift = length * (log_size + 1)
+            for pos in range(block, shift, stride):
+                for i in range(pos, pos + level * block):
+                    result[i + shift] = (result[i + shift] + result[i]) % mod
+        constant = [derivatives[log_size - stage]] * block
+        for pos in range(0, (1 << stage) * (log_size + 1), stride):
+            result[pos:pos + block] = constant
+    return _ranked_extract(result, positions, size, mod)
 
 
 def set_power_series_power(series, exponent: int, mod: int = 998244353) -> list[int]:
