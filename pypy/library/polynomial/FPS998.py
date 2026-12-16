@@ -56,6 +56,13 @@ _IRATE4 = (
     237271015, 763328711, 842971555, 379840935, 383893893, 737422053,
     724467863, 255520286, 56688345, 0,
 )
+_PRODUCT_RATE = (
+    0, 998244352, 86583718, 488723995, 628914303, 666194801,
+    15053575, 874402016, 759750650, 22288429, 394389327,
+    141599897, 866943752, 155587090, 267475518, 55761839,
+    191980575, 846679052, 487428904, 494746897, 255237477,
+    257196910, 0,
+)
 
 
 def _pow998(x: int, y: int) -> int:
@@ -121,8 +128,7 @@ def _inv998(x: int) -> int:
     return y * x65535 % 998244353
 
 
-def _butterfly(a: list[int], zero_half: int = 0) -> None:
-    """Transform in place. zero_half is 1 for a zero upper half, -1 for a zero lower half."""
+def _butterfly_blocks(a, zero_half):
     n = len(a)
     h = (n - 1).bit_length()
     length = (h - 2) % 3 if h >= 2 else h
@@ -261,6 +267,11 @@ def _butterfly(a: list[int], zero_half: int = 0) -> None:
             rot1 = rot1 * _RATE4[(~block & -~block).bit_length()] % MOD
         length += 3
 
+
+def _butterfly(a: list[int], zero_half: int = 0) -> None:
+    """Transform in place. zero_half is 1 for a zero upper half, -1 for a zero lower half."""
+    _butterfly_blocks(a, zero_half)
+    n = len(a)
     rot = 1
     for block in range(n >> 2):
         i = block << 2
@@ -280,7 +291,6 @@ def _butterfly(a: list[int], zero_half: int = 0) -> None:
 
 def _butterfly_inv(a: list[int]) -> None:
     n = len(a)
-    h = (n - 1).bit_length()
     irot = 1
     for block in range(n >> 2):
         i = block << 2
@@ -296,6 +306,12 @@ def _butterfly_inv(a: list[int]) -> None:
         a[i + 2] = (a0 + a1 - (a2 + a3)) * irot2 % MOD
         a[i + 3] = (a0 - a1 - imag) * irot3 % MOD
         irot = irot * _IRATE3[(~block & -~block).bit_length()] % MOD
+    _butterfly_blocks_inv(a)
+
+
+def _butterfly_blocks_inv(a):
+    n = len(a)
+    h = (n - 1).bit_length()
     length = h - 2 if h >= 2 else h
     if length > 2:
         rot1 = 1
@@ -422,6 +438,47 @@ def _butterfly_inv(a: list[int]) -> None:
             a[i + 3 * p] = (a0 - a1 - imag) % MOD
 
 
+def _multiply_blocks(x, y):
+    root = 1
+    for block, i in enumerate(range(0, len(x), 4)):
+        a0 = x[i]
+        a1 = x[i + 1]
+        a2 = x[i + 2]
+        a3 = x[i + 3]
+        b0 = y[i]
+        b1 = y[i + 1]
+        b2 = y[i + 2]
+        b3 = y[i + 3]
+        x[i] = (a0 * b0 + root * ((a1 * b3 + a2 * b2 + a3 * b1) % MOD)) % MOD
+        x[i + 1] = (a0 * b1 + a1 * b0 + root * ((a2 * b3 + a3 * b2) % MOD)) % MOD
+        x[i + 2] = (a0 * b2 + a1 * b1 + a2 * b0 + root * (a3 * b3 % MOD)) % MOD
+        x[i + 3] = (a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0) % MOD
+        root = root * _PRODUCT_RATE[(~block & -~block).bit_length()] % MOD
+
+
+def _convolution_overlap(short, long):
+    overlap = len(short) - 1
+    size = 8 << overlap.bit_length()
+    step = size - overlap
+    length = len(long) + overlap
+    inverse = MOD - (MOD - 1) // (size >> 2)
+    kernel = [v * inverse % MOD for v in short]
+    kernel += [0] * (size - len(short))
+    _butterfly_blocks(kernel, 1)
+    result = []
+    for start in range(0, length, step):
+        if start:
+            x = long[start - overlap:start + step]
+        else:
+            x = [0] * overlap + long[:step]
+        x += [0] * (size - len(x))
+        _butterfly_blocks(x, 0)
+        _multiply_blocks(x, kernel)
+        _butterfly_blocks_inv(x)
+        result.extend(x[overlap:overlap + min(step, length - start)])
+    return result
+
+
 def _convolution(
     a: list[int],
     b: list[int],
@@ -430,11 +487,15 @@ def _convolution(
     m = len(b)
     if not n or not m:
         return []
-    if min(n, m) <= 60:
-        if n > m:
-            a, b = b, a
-            n, m = m, n
-        result = [0] * (n + m - 1)
+    if n > m:
+        a, b = b, a
+        n, m = m, n
+    if n == 1:
+        value = a[0]
+        return [value * v % MOD for v in b]
+    result_size = n + m - 1
+    if n <= 20 or (n <= 60 and m < 4096):
+        result = [0] * result_size
         for i in range(n):
             value = a[i]
             if i & 7:
@@ -442,46 +503,38 @@ def _convolution(
                     result[i + j] += value * b[j]
             else:
                 for j in range(m):
-                    result[i + j] = (
-                        result[i + j] + value * b[j]
-                    ) % MOD
+                    result[i + j] = (result[i + j] + value * b[j]) % MOD
         return [value % MOD for value in result]
-    result_size = n + m - 1
+    if m >= max(4096, 16 * n):
+        return _convolution_overlap(a, b)
     size = 1 << (result_size - 1).bit_length()
     excess = result_size - (size >> 1)
     tail = None
-    if excess == 1 or size >= 1024 and excess <= 60:
+    if excess == 1 or (size >= 1024 and excess < n and excess <= size >> 4):
         size >>= 1
-        tail = [0] * excess
-        for i in range(excess):
-            value = 0
-            for j in range(excess - i):
-                value += a[n - 1 - j] * b[m - excess + i + j]
-                if j & 7 == 7:
-                    value %= MOD
-            tail[i] = value % MOD
+        if excess == 1:
+            tail = [a[-1] * b[-1] % MOD]
+        else:
+            left = a[-excess:]
+            right = left if a is b else b[-excess:]
+            tail = _convolution(left, right)[excess - 1:]
     x = a + [0] * (size - n)
-    _butterfly(x, int(n <= size >> 1))
+    _butterfly_blocks(x, int(n <= size >> 1))
     if a is b:
-        for i, value in enumerate(x):
-            x[i] = value * value % MOD
+        y = x
     else:
         y = b + [0] * (size - m)
-        _butterfly(y, int(m <= size >> 1))
-        for i, value in enumerate(y):
-            x[i] = x[i] * value % MOD
-    _butterfly_inv(x)
-    inverse = MOD - (MOD - 1) // size
+        _butterfly_blocks(y, int(m <= size >> 1))
+    _multiply_blocks(x, y)
+    _butterfly_blocks_inv(x)
+    inverse = MOD - (MOD - 1) // (size >> 2)
     if tail:
         result = [value * inverse % MOD for value in x]
         for i, value in enumerate(tail):
             result[i] = (result[i] - value) % MOD
         result += tail
         return result
-    return [
-        x[i] * inverse % MOD
-        for i in range(result_size)
-    ]
+    return [x[i] * inverse % MOD for i in range(result_size)]
 
 
 def _mod_sqrt(value: int) -> int:
@@ -575,15 +628,19 @@ def fps_mul(
 ) -> list[int]:
     """Return a * b modulo x^deg.
 
-    If deg is -1, the full convolution is returned. Neither input
-    list is modified.
+    With deg = -1 return the full convolution. Otherwise return exactly
+    deg coefficients, padding with zeros if necessary.
+
+    Constraints:
+        N = len(a), M = len(b), deg >= -1.
+        The required transform length is at most 2^23.
 
     Time:
-        O(N M) for small inputs.
-        O((N + M) log(N + M)) otherwise.
+        O(N M) for small inputs or O((N + M) log(N + M)) otherwise,
+        plus O(deg) for explicit padding.
 
     Space:
-        O(N + M).
+        O(N + M + max(deg, 0)).
     """
     if deg == 0:
         return []
@@ -599,10 +656,11 @@ def fps_mul(
         if len(b) > deg:
             b = b[:deg]
         result = _convolution(a, b)
-    if len(result) < deg:
+    if len(result) > deg:
+        del result[deg:]
+    elif len(result) < deg:
         result += [0] * (deg - len(result))
-        return result
-    return result[:deg]
+    return result
 
 
 def _extend_quotient(result, start, a, b, terms, inverse):
@@ -645,23 +703,24 @@ def fps_inv(
     if deg <= 16 or input_size <= 16:
         _extend_quotient(result, 1, (), a, input_size, result[0])
         return result
-    length = 1
-    inverse_length = _INV2
+    length = 256 if deg >= 4096 else 8
+    initial = result[:length]
+    _extend_quotient(initial, 1, (), a, input_size, result[0])
+    result[:length] = initial
+    inverse_length = MOD - (MOD - 1) // (length >> 1)
     while length + 8 < deg:
         size = length << 1
         f = a[:min(size, input_size)]
         f += [0] * (size - len(f))
         g = result[:length] + [0] * length
-        _butterfly(f, int(input_size <= length))
-        _butterfly(g, 1)
-        for i, value in enumerate(g):
-            f[i] = f[i] * value % MOD
-        _butterfly_inv(f)
+        _butterfly_blocks(f, int(input_size <= length))
+        _butterfly_blocks(g, 1)
+        _multiply_blocks(f, g)
+        _butterfly_blocks_inv(f)
         f[:length] = [0] * length
-        _butterfly(f, -1)
-        for i, value in enumerate(g):
-            f[i] = f[i] * value % MOD
-        _butterfly_inv(f)
+        _butterfly_blocks(f, -1)
+        _multiply_blocks(f, g)
+        _butterfly_blocks_inv(f)
         limit = size if size < deg else deg
         scale = -inverse_length * inverse_length % MOD
         for i in range(length, limit):
@@ -712,32 +771,29 @@ def fps_div(
         return result
     if deg >= 256 and min(deg, len(a)) > size - deg + 61:
         inverse = fps_inv(b, half) + [0] * half
-        _butterfly(inverse, 1)
+        _butterfly_blocks(inverse, 1)
         low = a[:half] + [0] * (size - min(len(a), half))
-        _butterfly(low, 1)
-        for i in range(size):
-            low[i] = low[i] * inverse[i] % MOD
-        _butterfly_inv(low)
-        scale = MOD - (MOD - 1) // size
+        _butterfly_blocks(low, 1)
+        _multiply_blocks(low, inverse)
+        _butterfly_blocks_inv(low)
+        scale = MOD - (MOD - 1) // (size >> 2)
         for i in range(half):
             low[i] = low[i] * scale % MOD
         result = low[:half]
         low[half:] = [0] * half
         residual = b[:deg] + [0] * (size - min(len(b), deg))
-        _butterfly(low, 1)
-        _butterfly(residual)
-        for i in range(size):
-            residual[i] = residual[i] * low[i] % MOD
+        _butterfly_blocks(low, 1)
+        _butterfly_blocks(residual, int(len(b) <= half))
+        _multiply_blocks(residual, low)
         del low
-        _butterfly_inv(residual)
+        _butterfly_blocks_inv(residual)
         residual[:half] = [0] * half
         for i in range(half, deg):
             value = a[i] if i < len(a) else 0
             residual[i] = (value - residual[i] * scale) % MOD
-        _butterfly(residual, -1)
-        for i in range(size):
-            residual[i] = residual[i] * inverse[i] % MOD
-        _butterfly_inv(residual)
+        _butterfly_blocks(residual, -1)
+        _multiply_blocks(residual, inverse)
+        _butterfly_blocks_inv(residual)
         result += [residual[i] * scale % MOD for i in range(half, deg)]
         return result
     result = _convolution(a[:deg], fps_inv(b, deg))
@@ -866,108 +922,86 @@ def fps_exp(
         deg = len(a)
     if not deg:
         return []
-    nonzero = False
-    limit = len(a)
-    if limit > deg:
-        limit = deg
-    for i in range(1, limit):
-        if a[i]:
-            nonzero = True
-            break
-    if not nonzero:
-        return [1] + [0] * (deg - 1)
+    limit = min(len(a), deg)
     while limit > 1 and not a[limit - 1]:
         limit -= 1
+    if limit <= 1:
+        return [1] + [0] * (deg - 1)
     small = deg <= 32 or limit <= 17
-    inverse_size = deg - 1 if small else 1 << (deg - 1).bit_length()
-    inverse = [0] * (inverse_size + 1)
+    inverse = [0] * deg
     inverse[1] = 1
-    for i in range(2, inverse_size + 1):
+    for i in range(2, deg):
         quotient, remainder = divmod(MOD, i)
         inverse[i] = (
             MOD - inverse[remainder] * quotient % MOD
         )
 
+    initial = deg if small else 16
+    derivative = [i * a[i] % MOD for i in range(1, min(limit, initial))]
+    result = [1] + [0] * (initial - 1)
+    for i in range(1, initial):
+        value = 0
+        for j in range(min(i, len(derivative))):
+            value += derivative[j] * result[i - 1 - j]
+            if j & 7 == 7:
+                value %= MOD
+        result[i] = value % MOD * inverse[i] % MOD
     if small:
-        derivative = [i * a[i] % MOD for i in range(1, limit)]
-        result = [1] + [0] * (deg - 1)
-        for i in range(1, deg):
-            value = 0
-            for j in range(min(i, len(derivative))):
-                value += derivative[j] * result[i - 1 - j]
-                if j & 7 == 7:
-                    value %= MOD
-            result[i] = value % MOD * inverse[i] % MOD
         return result
 
-    result = [1, a[1] if len(a) > 1 else 0]
-    inverse_result = [1]
-    transformed_inverse = [1, 1]
-    length = 2
-    while length < deg:
+    length = initial
+    inverse_result = [1] + [0] * (length // 2 - 1)
+    _extend_quotient(inverse_result, 1, (), result, len(inverse_result), 1)
+    transformed_inverse = inverse_result + [0] * (length // 2)
+    _butterfly_blocks(transformed_inverse, 1)
+    while length + 8 < deg:
+        size = length << 1
         transformed_result = result + [0] * length
-        _butterfly(transformed_result, 1)
-        work = [
-            transformed_result[i]
-            * transformed_inverse[i]
-            % MOD
-            for i in range(len(transformed_inverse))
-        ]
-        _butterfly_inv(work)
+        _butterfly_blocks(transformed_result, 1)
+        work = transformed_result[:length]
+        _multiply_blocks(work, transformed_inverse)
+        _butterfly_blocks_inv(work)
         work[:length >> 1] = [0] * (length >> 1)
-        _butterfly(work, -1)
-        for i, value in enumerate(transformed_inverse):
-            work[i] = work[i] * value % MOD
-        _butterfly_inv(work)
-        scale = -inverse[length] * inverse[length] % MOD
+        _butterfly_blocks(work, -1)
+        _multiply_blocks(work, transformed_inverse)
+        _butterfly_blocks_inv(work)
+        inv_length = inverse[length >> 2]
+        scale = -inv_length * inv_length % MOD
         inverse_result += [work[i] * scale % MOD for i in range(length >> 1, length)]
-        transformed_inverse = (
-            inverse_result + [0] * length
-        )
-        _butterfly(transformed_inverse, 1)
+        transformed_inverse = inverse_result + [0] * length
+        _butterfly_blocks(transformed_inverse, 1)
 
-        input_limit = len(a)
-        if input_limit > length:
-            input_limit = length
-        derivative = a[:input_limit]
-        derivative += [0] * (length - input_limit)
-        for i in range(1, length):
-            derivative[i - 1] = (
-                derivative[i] * i % MOD
-            )
-        derivative[-1] = 0
-        _butterfly(derivative)
-        for i in range(len(derivative)):
-            derivative[i] = (
-                derivative[i] * transformed_result[i] % MOD
-            )
-        _butterfly_inv(derivative)
-        inv_size = inverse[length]
-        for i in range(1, length):
-            derivative[i - 1] = (derivative[i - 1] * inv_size - result[i] * i) % MOD
-        derivative[-1] = derivative[-1] * inv_size % MOD
-        derivative += derivative
-        derivative[-1] = 0
-        derivative[:length - 1] = [0] * (length - 1)
-        _butterfly(derivative)
-        for i, value in enumerate(transformed_inverse):
-            derivative[i] = derivative[i] * value % MOD
-        _butterfly_inv(derivative)
-        inv_size = inverse[length * 2]
-        for i in range(length * 2 - 1, length - 1, -1):
-            derivative[i] = derivative[i - 1] * inv_size % MOD * inverse[i] % MOD
-        derivative[:length] = [0] * length
-        upper = len(a)
-        if upper > length << 1:
-            upper = length << 1
+        derivative = [0] * length
+        for i in range(1, min(length, limit)):
+            derivative[i] = a[i] * i % MOD
+        _butterfly_blocks(derivative, int(limit <= length >> 1))
+        _multiply_blocks(derivative, transformed_result)
+        _butterfly_blocks_inv(derivative)
+        for i in range(length):
+            derivative[i] = (derivative[i] * inv_length - result[i] * i) % MOD
+        derivative = [0] * length + derivative
+        _butterfly_blocks(derivative, -1)
+        _multiply_blocks(derivative, transformed_inverse)
+        _butterfly_blocks_inv(derivative)
+        inv_size = inverse[length >> 1]
+        upper = min(size, deg)
         for i in range(length, upper):
+            derivative[i] = derivative[i] * inv_size % MOD * inverse[i] % MOD
+        derivative[:length] = [0] * length
+        for i in range(length, min(upper, limit)):
             derivative[i] += a[i]
-        _butterfly(derivative)
-        for i, value in enumerate(transformed_result):
-            derivative[i] = derivative[i] * value % MOD
-        _butterfly_inv(derivative)
-        result += [derivative[i] * inv_size % MOD for i in range(length, min(length * 2, deg))]
-        length <<= 1
+        _butterfly_blocks(derivative, -1)
+        _multiply_blocks(derivative, transformed_result)
+        _butterfly_blocks_inv(derivative)
+        result += [derivative[i] * inv_size % MOD for i in range(length, upper)]
+        length = size
+    for i in range(length, deg):
+        value = 0
+        for j in range(1, min(i + 1, limit)):
+            value += j * a[j] % MOD * result[i - j]
+            if j & 7 == 0:
+                value %= MOD
+        result.append(value % MOD * inverse[i] % MOD)
     return result
 
 
@@ -1008,28 +1042,58 @@ def fps_pow(
         return [0] * deg
     shift = leading * exponent
     size = deg - shift
-    if exponent == 2:
-        source = a[leading:leading + size]
-        return [0] * shift + fps_mul(source, source, size)
+    limit = min(limit, leading + size)
+    while limit > leading + 1 and not a[limit - 1]:
+        limit -= 1
+    if exponent <= 4 and size <= 1 << 22:
+        source = a[leading:limit]
+        result = _convolution(source, source)
+        if exponent > 2:
+            if len(result) > size:
+                del result[size:]
+            result = _convolution(result, source if exponent == 3 else result)
+        if len(result) > size:
+            del result[size:]
+        elif len(result) < size:
+            result += [0] * (size - len(result))
+        return [0] * shift + result if shift else result
+
     constant = a[leading]
+    coefficient = pow(constant, exponent, MOD)
+    multiplier = exponent % MOD
+    if limit == leading + 1 or not multiplier:
+        result = [0] * deg
+        result[shift] = coefficient
+        return result
     inverse_constant = _inv998(constant)
     normalized = [
         a[i] * inverse_constant % MOD
         for i in range(leading, limit)
     ]
-    if len(normalized) < size:
-        normalized += [0] * (size - len(normalized))
-    else:
-        normalized = normalized[:size]
+    if len(normalized) <= 24:
+        result = [0] * deg
+        result[shift] = coefficient
+        inverse = [1] * size
+        for i in range(2, size):
+            q, r = divmod(MOD, i)
+            inverse[i] = MOD - inverse[r] * q % MOD
+        weights = [(multiplier + 1) * j % MOD for j in range(len(normalized))]
+        for i in range(1, size):
+            value = 0
+            for j in range(1, min(i + 1, len(normalized))):
+                value += normalized[j] * result[shift + i - j] % MOD * (weights[j] - i)
+                if j & 7 == 0:
+                    value %= MOD
+            result[shift + i] = value % MOD * inverse[i] % MOD
+        return result
     logarithm = fps_log(normalized, size)
-    multiplier = exponent % MOD
     for i in range(size):
         logarithm[i] = logarithm[i] * multiplier % MOD
     result = fps_exp(logarithm, size)
-    coefficient = pow(constant, exponent, MOD)
-    for i in range(size):
-        result[i] = result[i] * coefficient % MOD
-    return [0] * shift + result
+    if coefficient != 1:
+        for i in range(size):
+            result[i] = result[i] * coefficient % MOD
+    return [0] * shift + result if shift else result
 
 
 def fps_pow_cyclic(
@@ -1462,22 +1526,21 @@ def online_convolution(
     g: list[int],
     h,
 ) -> list[int]:
-    """Return the solution of an online convolution recurrence.
+    """Update and return f in place from left to right.
 
-    The returned list is the same list as ``f``. For each ``n`` in order,
-    ``f[n]`` is set to ``h(value, n)``, where ``value`` is the initial
-    value of ``f[n]`` plus
-    ``sum(f[i] * g[n - i] for i in range(n))`` modulo 998244353.
-    Thus, ``f[0]`` is set to ``h(f[0], 0)``.
+    Each f[i] becomes h(value, i) modulo 998244353, where value is its
+    initial value plus the sum of f[i-j] * g[j] for 1 <= j <= i and
+    j < len(g), using updated f and the original g, modulo 998244353.
 
     Constraints:
+        Coefficients are residues modulo 998244353.
         The required transform lengths are at most 2^23.
 
     Time:
-        O(N log^2 N), where N is len(f).
+        O(N log^2 N) for N = len(f), excluding h.
 
     Space:
-        O(N).
+        O(N), excluding h.
     """
     n = len(f)
     if not n:
@@ -1489,66 +1552,57 @@ def online_convolution(
     if f is g:
         g = g.copy()
 
-    block_size = n if len(g) <= 32 else 32
-    transformed_kernels = {}
-    shift = n.bit_length()
-    mask = (1 << shift) - 1
-    stack = []
-    left = 0
-    right = n
-    while True:
-        while right - left > block_size:
-            stack.append((left << shift) | right)
-            right = (left + right) >> 1
-
-        for i in range(left, right):
+    support = len(g) - 1
+    block_size = n if support <= 64 else 32
+    kernels = {}
+    for left in range(0, n, block_size):
+        end = min(left + block_size, n)
+        for i in range(left, end):
             value = f[i]
-            start = max(left, i - len(g) + 1)
-            for j in range(start, i):
-                value += f[j] * g[i - j]
-                if j & 7 == 7:
-                    value %= MOD
-            if start < i:
+            limit = min(i - left, support)
+            j = 1
+            while j + 7 <= limit:
+                value = (
+                    value
+                    + f[i - j] * g[j]
+                    + f[i - j - 1] * g[j + 1]
+                    + f[i - j - 2] * g[j + 2]
+                    + f[i - j - 3] * g[j + 3]
+                    + f[i - j - 4] * g[j + 4]
+                    + f[i - j - 5] * g[j + 5]
+                    + f[i - j - 6] * g[j + 6]
+                    + f[i - j - 7] * g[j + 7]
+                ) % MOD
+                j += 8
+            while j <= limit:
+                value += f[i - j] * g[j]
+                j += 1
+            if limit:
                 value %= MOD
             f[i] = h(value, i) % MOD
-        if not stack:
+        if end == n:
             break
 
-        interval = stack.pop()
-        right = interval & mask
-        left = interval >> shift
-        middle = (left + right) >> 1
-        width = right - left
-        kernel_size = min(len(g) - 1, width - 1)
-        inverse = 1
-        if kernel_size > 0:
-            if min(middle - left, kernel_size) <= 60:
-                product = _convolution(f[left:middle], g[1:width])
-            else:
-                size = 1 << (width - 2).bit_length()
-                kernel = transformed_kernels.get(width)
-                if kernel is None:
-                    kernel = g[1:width]
-                    kernel += [0] * (size - len(kernel))
-                    _butterfly(kernel)
-                    transformed_kernels[width] = kernel
-                product = (
-                    f[left:middle] + [0] * (size - (middle - left))
-                )
-                _butterfly(product)
-                for i in range(size):
-                    product[i] = product[i] * kernel[i] % MOD
-                _butterfly_inv(product)
-                inverse = MOD - (MOD - 1) // size
-            start = middle - left - 1
-            limit = min(width - 1, len(product))
-            for i in range(start, limit):
-                index = left + i + 1
-                value = f[index] + product[i] * inverse % MOD
-                if value >= MOD:
-                    value -= MOD
-                f[index] = value
-        left = middle
+        length = min(end & -end, support)
+        count = min(n - end, length)
+        size = 1 << (length + count - 2).bit_length()
+        kernel = kernels.get(size)
+        if kernel is None:
+            inverse = MOD - (MOD - 1) // (size >> 2)
+            terms = min(support, size)
+            kernel = [g[i] * inverse % MOD for i in range(1, terms + 1)]
+            kernel += [0] * (size - terms)
+            _butterfly_blocks(kernel, int(terms <= size >> 1))
+            kernels[size] = kernel
+        product = f[end - length:end] + [0] * (size - length)
+        _butterfly_blocks(product, int(length <= size >> 1))
+        _multiply_blocks(product, kernel)
+        _butterfly_blocks_inv(product)
+        for i in range(count):
+            value = f[end + i] + product[length - 1 + i]
+            if value >= MOD:
+                value -= MOD
+            f[end + i] = value
     return f
 
 
@@ -1618,67 +1672,93 @@ def polynomial_product(
         The required transform lengths are at most 2^23.
 
     Time:
-        O(N log N + D log^2 D), where D is the sum of the
-        degrees.
+        O(N + D log^2(D + 2)), where N is the total number of input
+        coefficients and D is the sum of the degrees.
 
     Space:
         O(N + D).
     """
-    count = len(polynomials)
-    if not count:
-        return [1]
-    if count >= 64 and all(
-        len(polynomial) == 2 and polynomial[1]
-        for polynomial in polynomials
-    ):
-        blocks = []
-        for start in range(0, count, 64):
-            product = [1]
-            for i in range(start, min(start + 64, count)):
-                a, b = polynomials[i]
-                product.append(product[-1] * b % MOD)
-                for j in range(len(product) - 2, 0, -1):
-                    product[j] = (
-                        product[j] * a + product[j - 1] * b
-                    ) % MOD
-                product[0] = product[0] * a % MOD
-            blocks.append(product)
-        return polynomial_product(blocks)
-    queue = [None] * count
-    first_length = -1
-    same_length = True
-    for i in range(count):
-        polynomial = _trim(polynomials[i].copy())
-        if not polynomial:
+    queue = []
+    scale = 1
+    block = []
+    for p in polynomials:
+        degree = len(p) - 1
+        while degree >= 0 and not p[degree]:
+            degree -= 1
+        if degree < 0:
             return []
-        queue[i] = polynomial
-        length = len(polynomial)
-        if i:
-            if length != first_length:
-                same_length = False
+        if not degree:
+            scale = scale * p[0] % MOD
+            continue
+        if degree >= 32:
+            queue.append(p if degree + 1 == len(p) else p[:degree + 1])
+            continue
+        if len(block) + degree > 65:
+            queue.append(block)
+            block = []
+        if not block:
+            block = p[:degree + 1]
+        elif degree == 1:
+            a, b = p[0], p[1]
+            block.append(block[-1] * b % MOD)
+            for j in range(len(block) - 2, 0, -1):
+                block[j] = (block[j] * a + block[j - 1] * b) % MOD
+            block[0] = block[0] * a % MOD
+        elif degree == 2:
+            a, b, c = p[0], p[1], p[2]
+            n = len(block)
+            block.append((block[-1] * b + block[-2] * c) % MOD)
+            block.append(block[n - 1] * c % MOD)
+            for j in range(n - 1, 1, -1):
+                block[j] = (block[j] * a + block[j - 1] * b + block[j - 2] * c) % MOD
+            block[1] = (block[1] * a + block[0] * b) % MOD
+            block[0] = block[0] * a % MOD
         else:
-            first_length = length
-    if same_length and first_length == 1:
-        value = 1
-        for polynomial in queue:
-            value = value * polynomial[0] % MOD
-        return [value]
-    if same_length:
-        source_index = 0
-        remaining = count
-        while remaining > 1:
-            left = queue[source_index]
-            right = queue[source_index + 1]
-            queue[source_index] = None
-            queue[source_index + 1] = None
-            queue.append(
-                _convolution(left, right)
-            )
-            source_index += 2
-            remaining -= 1
-        return queue[source_index]
-    if not same_length:
+            block = _convolution(block, p if degree + 1 == len(p) else p[:degree + 1])
+    if block:
+        queue.append(block)
+    if not queue:
+        return [scale]
+    if len(queue) == 1:
+        if scale == 1:
+            return queue[0].copy()
+        return [v * scale % MOD for v in queue[0]]
+    queue.sort(key=len)
+    if scale != 1:
+        queue[0] = [v * scale % MOD for v in queue[0]]
+
+    pending = []
+    while len(queue) >= 4:
+        merged = []
+        stop = len(queue) - len(queue) % 4
+        for i in range(0, stop, 4):
+            degree = len(queue[i]) + len(queue[i + 1]) + len(queue[i + 2]) + len(queue[i + 3]) - 4
+            size = 1 << (degree - 1).bit_length()
+            if size * 3 > degree * 4 or len(queue[i + 3]) > size >> 1:
+                pending.extend(queue[i:i + 4])
+                continue
+            x = queue[i] + [0] * (size - len(queue[i]))
+            _butterfly_blocks(x, 1)
+            for j in range(i + 1, i + 4):
+                y = queue[j] + [0] * (size - len(queue[j]))
+                _butterfly_blocks(y, 1)
+                _multiply_blocks(x, y)
+            _butterfly_blocks_inv(x)
+            inverse = MOD - (MOD - 1) // (size >> 2)
+            out = [x[j] * inverse % MOD for j in range(min(size, degree + 1))]
+            if degree == size:
+                top = queue[i][-1]
+                for j in range(i + 1, i + 4):
+                    top = top * queue[j][-1] % MOD
+                out[0] = (out[0] - top) % MOD
+                out.append(top)
+            merged.append(out)
+        pending.extend(queue[stop:])
+        queue = merged
+    if pending:
+        queue.extend(pending)
         queue.sort(key=len)
+    count = len(queue)
 
     generated = []
     source_index = 0
@@ -5969,13 +6049,46 @@ class GeneratingFunction:
         mod = 998244353
         n = min(mod - 1, max(n, 2 * now - 1))
         fac.extend([1] * (n + 1 - now))
-        for i in range(now, n + 1):
-            fac[i] = fac[i - 1] * i % mod
         ifac = self._ifac
         ifac.extend([1] * (n + 1 - now))
-        ifac[n] = pow(fac[n], -1, mod)
-        for i in range(n, now, -1):
-            ifac[i - 1] = ifac[i] * i % mod
+        block = (n + 1 - now) >> 2
+        end = now + 4 * block
+        a = fac[now - 1]
+        b = c = d = 1
+        for i in range(now, now + block):
+            a = a * i % mod
+            b = b * (i + block) % mod
+            c = c * (i + 2 * block) % mod
+            d = d * (i + 3 * block) % mod
+            fac[i] = a
+            fac[i + block] = b
+            fac[i + 2 * block] = c
+            fac[i + 3 * block] = d
+        ab = a * b % mod
+        abc = ab * c % mod
+        value = abc * d % mod
+        for i in range(end, n + 1):
+            value = value * i % mod
+            fac[i] = value
+        inv_d = pow(value, -1, mod)
+        for i in range(n, end - 1, -1):
+            ifac[i] = inv_d
+            inv_d = inv_d * i % mod
+        inv_c = inv_d * d % mod
+        inv_b = inv_c * c % mod
+        inv_a = inv_b * b % mod
+        for i in range(now + block - 1, now - 1, -1):
+            ifac[i] = inv_a
+            ifac[i + block] = inv_b
+            ifac[i + 2 * block] = inv_c
+            ifac[i + 3 * block] = inv_d
+            inv_a = inv_a * i % mod
+            inv_b = inv_b * (i + block) % mod
+            inv_c = inv_c * (i + 2 * block) % mod
+            inv_d = inv_d * (i + 3 * block) % mod
+            fac[i + block] = fac[i + block] * a % mod
+            fac[i + 2 * block] = fac[i + 2 * block] * ab % mod
+            fac[i + 3 * block] = fac[i + 3 * block] * abc % mod
 
     def ogf_to_egf(self, a: list[int]) -> list[int]:
         """Return [a[i] / i! modulo 998244353] for the OGF coefficient array a.

@@ -8,7 +8,7 @@ class Combination:
     """Precomputed factorials modulo a prime.
 
     Constraints:
-        Every requested n is smaller than mod.
+        mod is prime and all factorial indices are smaller than mod.
 
     Time:
         O(N) construction and amortized extension.
@@ -27,11 +27,25 @@ class Combination:
         self._mod = mod
         self.make_table(N)
 
+    def _modulus(self) -> int:
+        mod = self._mod
+        if mod == 998244353:
+            return 998244353
+        if mod == 1000000007:
+            return 1000000007
+        return mod
+
     def make_table(self, n: int) -> None:
-        """Extend the table through n.
+        """Extend the factorial and inverse factorial tables through n.
+
+        Constraints:
+            0 <= n < mod.
 
         Time:
-            Amortized O(N).
+            O(1) if cached, otherwise O(n + log mod).
+
+        Space:
+            O(n) on expansion.
         """
         fac = self._fac
         now = len(fac)
@@ -43,30 +57,67 @@ class Combination:
         ifac = [1] * (n + 1)
         fac[:now] = self._fac
         ifac[:now] = self._ifac
-        for i in range(now, n + 1):
-            fac[i] = fac[i - 1] * i % mod
-        ifac[n] = pow(fac[n], -1, mod)
-        for i in range(n, now, -1):
-            ifac[i - 1] = ifac[i] * i % mod
+        block = (n + 1 - now) >> 2
+        end = now + 4 * block
+        a = fac[now - 1]
+        b = c = d = 1
+        for i in range(now, now + block):
+            m = self._modulus()
+            a = a * i % m
+            b = b * (i + block) % m
+            c = c * (i + 2 * block) % m
+            d = d * (i + 3 * block) % m
+            fac[i] = a
+            fac[i + block] = b
+            fac[i + 2 * block] = c
+            fac[i + 3 * block] = d
+        ab = a * b % mod
+        abc = ab * c % mod
+        value = abc * d % mod
+        for i in range(end, n + 1):
+            value = value * i % mod
+            fac[i] = value
+        inv_d = pow(value, -1, mod)
+        for i in range(n, end - 1, -1):
+            ifac[i] = inv_d
+            inv_d = inv_d * i % mod
+        inv_c = inv_d * d % mod
+        inv_b = inv_c * c % mod
+        inv_a = inv_b * b % mod
+        for i in range(now + block - 1, now - 1, -1):
+            m = self._modulus()
+            ifac[i] = inv_a
+            ifac[i + block] = inv_b
+            ifac[i + 2 * block] = inv_c
+            ifac[i + 3 * block] = inv_d
+            inv_a = inv_a * i % m
+            inv_b = inv_b * (i + block) % m
+            inv_c = inv_c * (i + 2 * block) % m
+            inv_d = inv_d * (i + 3 * block) % m
+            fac[i + block] = fac[i + block] * a % m
+            fac[i + 2 * block] = fac[i + 2 * block] * ab % m
+            fac[i + 3 * block] = fac[i + 3 * block] * abc % m
         self._fac = fac
         self._ifac = ifac
 
     def C(self, n: int, k: int) -> int:
-        """Return n choose k.
+        """Return n choose k, or zero if k is outside [0, n].
+
+        Constraints:
+            n < mod.
 
         Time:
-            Amortized O(1).
+            O(1) if cached, otherwise O(n + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n).
         """
-        if n < k or k < 0 or n < 0:
+        if n < k or k < 0:
             return 0
         self.make_table(n)
-        return (
-            self._fac[n]
-            * self._ifac[k]
-            % self._mod
-            * self._ifac[n - k]
-            % self._mod
-        )
+        mod = self._modulus()
+        ifac = self._ifac
+        return self._fac[n] * ifac[k] % mod * ifac[n - k] % mod
 
     def prefix_sums(self, c: int, upper: list[int]) -> list[int]:
         """Return the sum of binom(c + i, j) modulo mod at each index i.
@@ -114,7 +165,7 @@ class Combination:
             else:
                 rows = i - last
                 columns = bound - previous_bound
-                row_cost += max(rows, columns, rows - columns) + 2 * rows
+                row_cost += max(rows, columns, rows - columns)
             last = i
             previous_bound = bound
             low = min(low, bound)
@@ -124,12 +175,12 @@ class Combination:
         if queries:
             order = range(first, last + 1)
             span = last - first
-            block_size = max(1, isqrt(span * (high - low) // queries))
+            block_size = max(1, isqrt(3 * span * (high - low) // queries))
             block_size = min(span + 1, block_size)
             sort_cost = 88 * queries
             if (
                 high > low
-                and row_cost - low - 3 * span > sort_cost + block_size * queries
+                and row_cost - low - span > sort_cost + block_size * queries
             ):
                 stride = 2 * (high + 1) + 1
 
@@ -149,7 +200,7 @@ class Combination:
                     bound = (values[i] >> 1) - 1
                     rows = i - previous_index
                     columns = bound - previous_bound
-                    mo_cost += max(abs(rows), abs(columns), abs(rows - columns)) + 2 * abs(rows)
+                    mo_cost += max(abs(rows), abs(columns), abs(rows - columns))
                     previous_index = i
                     previous_bound = bound
                 if mo_cost + sort_cost < row_cost:
@@ -167,10 +218,12 @@ class Combination:
         return values
 
     def _prefix_walk(self, c: int, values: list[int], order: range | list[int]) -> None:
+        if not isinstance(order, range):
+            self._prefix_mo(c, values, order)
+            return
         mod = self._mod
         fac = self._fac
         ifac = self._ifac
-        inv2 = (mod + 1) // 2
         n = c + order[0]
         r = 0
         prefix = 1
@@ -187,38 +240,83 @@ class Combination:
             while n < next_n:
                 prefix = (2 * prefix - fac[n] * ifac[r] % mod * ifac[n - r]) % mod
                 n += 1
-            while n > next_n and r > next_r:
-                n -= 1
-                term = fac[n] * ifac[r] % mod * ifac[n - r] % mod
-                prefix = (prefix - term) * inv2 % mod
-                r -= 1
             if r != next_r:
-                low = min(r, next_r) + 1
-                high = max(r, next_r) + 1
                 total = 0
-                for j in range(low, high):
-                    total += ifac[j] * ifac[n - j] % mod
+                for j in range(min(r, next_r) + 1, max(r, next_r) + 1):
+                    total += ifac[j] * ifac[n - j] % self._modulus()
                 change = fac[n] * (total % mod)
                 prefix = (prefix + (change if next_r > r else -change)) % mod
                 r = next_r
-            while n > next_n:
-                n -= 1
-                term = fac[n] * ifac[r] % mod * ifac[n - r] % mod
-                prefix = (prefix + term) * inv2 % mod
             values[i] = ~prefix if code & 1 else prefix
 
+    def _prefix_mo(self, c, values, order):
+        mod = self._mod
+        fac = self._fac
+        ifac = self._ifac
+        scaled = [0] * min(len(values), len(fac) - c)
+        inv2 = (mod + 1) // 2
+        power = 1
+        for i in range(len(scaled)):
+            power = power * inv2 % mod
+            scaled[i] = fac[c + i] * power % mod
+
+        row = order[0]
+        r = 0
+        prefix = pow(inv2, row, mod)
+        for i in order:
+            code = values[i]
+            target = (code >> 1) - 1
+            if (row < i and r < target) or (row > i and r > target):
+                diagonal = row - r
+                end = min(i, diagonal + target) if i > row else max(i, diagonal + target)
+                offset = c + diagonal - 1
+                total = 0
+                for j in range(min(row, end), max(row, end)):
+                    total += scaled[j] * ifac[j - diagonal + 1] % self._modulus()
+                change = ifac[offset] * (total % mod)
+                prefix += change if end > row else -change
+                r += end - row
+                row = end
+            if row != i:
+                total = 0
+                for j in range(min(row, i), max(row, i)):
+                    total += scaled[j] * ifac[c + j - r] % self._modulus()
+                change = ifac[r] * (total % mod)
+                prefix += change if i < row else -change
+                row = i
+            if r != target:
+                total = 0
+                for j in range(min(r, target) + 1, max(r, target) + 1):
+                    total += ifac[j] * ifac[c + i - j] % self._modulus()
+                change = 2 * scaled[i] * (total % mod)
+                prefix += change if target > r else -change
+                r = target
+            prefix %= mod
+            values[i] = ~prefix if code & 1 else prefix
+        power = 1
+        for i, value in enumerate(values):
+            if value > 0:
+                values[i] = value * power % mod
+            elif value < -1:
+                values[i] = ~(~value * power % mod)
+            power = power * 2 % mod
+
     def P(self, n: int, k: int) -> int:
-        """Return the number of k-permutations of n.
+        """Return the number of k-permutations of n, or zero if k is outside [0, n].
+
+        Constraints:
+            n < mod.
 
         Time:
-            Amortized O(1).
+            O(1) if cached, otherwise O(n + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n).
         """
-        if n < k or k < 0 or n < 0:
+        if n < k or k < 0:
             return 0
         self.make_table(n)
-        return (
-            self._fac[n] * self._ifac[n - k] % self._mod
-        )
+        return self._fac[n] * self._ifac[n - k] % self._modulus()
 
     def H(self, n: int, k: int) -> int:
         """Return the number of size-k multisets from n kinds.
@@ -253,40 +351,54 @@ class Combination:
     def inv(self, n: int) -> int:
         """Return the modular inverse of n.
 
+        Constraints:
+            1 <= n < mod.
+
         Time:
-            Amortized O(1).
+            O(1) if cached, otherwise O(n + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n).
         """
         self.make_table(n)
-        return (
-            self._fac[n - 1] * self._ifac[n] % self._mod
-        )
+        return self._fac[n - 1] * self._ifac[n] % self._modulus()
 
     def iC(self, n: int, k: int) -> int:
-        """Return the inverse of n choose k.
+        """Return the modular inverse of n choose k, or zero if k is outside [0, n].
+
+        Constraints:
+            n < mod.
 
         Time:
-            Amortized O(1).
+            O(1) if cached, otherwise O(n + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n).
         """
-        if n < k or k < 0 or n < 0:
+        if n < k or k < 0:
             return 0
         self.make_table(n)
         fac = self._fac
         ifac = self._ifac
-        mod = self._mod
+        mod = self._modulus()
         return ifac[n] * fac[k] % mod * fac[n - k] % mod
 
     def iP(self, n: int, k: int) -> int:
-        """Return the inverse of the number of k-permutations.
+        """Return the modular inverse of the number of k-permutations of n, or zero if k is outside [0, n].
+
+        Constraints:
+            n < mod.
 
         Time:
-            Amortized O(1).
+            O(1) if cached, otherwise O(n + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n).
         """
-        if n < k or k < 0 or n < 0:
+        if n < k or k < 0:
             return 0
         self.make_table(n)
-        return (
-            self._ifac[n] * self._fac[n - k] % self._mod
-        )
+        return self._ifac[n] * self._fac[n - k] % self._modulus()
 
     def iH(self, n: int, k: int) -> int:
         """Return the inverse of H(n, k).

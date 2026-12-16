@@ -24,6 +24,35 @@ _MILLER_RABIN_BASES = (
 )
 
 
+def _sieve(n, stride):
+    length = (n + 1) // stride
+    step = 2 // stride
+    unit = b"\1" if stride == 2 else b"\0\1"
+    wheel = bytearray(unit) * 1155
+    for p in (3, 5, 7, 11):
+        wheel[p // stride::p * step] = b"\0" * (1155 // p)
+    sieve = wheel * ((length + len(wheel) - 1) // len(wheel))
+    del sieve[length:]
+    sieve[1 // stride] = 0
+    if stride == 1:
+        sieve[2] = 1
+    for p in (3, 5, 7, 11):
+        sieve[p // stride] = 1
+    block = max(isqrt(n), 1048576)
+    for lo in range(0, length, block):
+        end = min(lo + block, length)
+        p = 13
+        while p * p < end * stride:
+            if sieve[p // stride]:
+                start = p * p // stride
+                gap = p * step
+                if start < lo:
+                    start = lo + (start - lo) % gap
+                sieve[start:end:gap] = b"\0" * ((end - 1 - start) // gap + 1)
+            p += 2
+    return sieve
+
+
 def prime_sieve(n: int) -> bytearray:
     """Return a bytearray of length n + 1 whose entry i is 1 exactly when i is prime.
     Entries 0 and 1, when present, are zero.
@@ -37,30 +66,9 @@ def prime_sieve(n: int) -> bytearray:
     Space:
         O(n), including the result.
     """
-    if n < 1:
-        return bytearray(n + 1)
-    sieve = bytearray(b"\1") * (n + 1)
-    sieve[0] = 0
-    sieve[1] = 0
-    if n < 4096:
-        p = 2
-        while p * p <= n:
-            if sieve[p]:
-                start = p * p
-                sieve[start:n + 1:p] = b"\0" * ((n - start) // p + 1)
-            p += 1
-        return sieve
-    sieve[4:n + 1:2] = b"\0" * ((n - 4) // 2 + 1)
-    p = 3
-    while p * p <= n:
-        if sieve[p]:
-            start = p * p
-            step = p << 1
-            sieve[start:n + 1:step] = (
-                b"\0" * ((n - start) // step + 1)
-            )
-        p += 2
-    return sieve
+    if n < 11:
+        return bytearray(b"\0\0\1\1\0\1\0\1\0\0\0"[:n + 1])
+    return _sieve(n, 1)
 
 
 def enumerate_primes(n: int) -> list[int]:
@@ -70,13 +78,44 @@ def enumerate_primes(n: int) -> list[int]:
         n >= 0.
 
     Time:
-        O(N log log N).
+        O(n log log(n + 2)).
 
     Space:
-        O(N).
+        O(n), including the result.
     """
-    sieve = prime_sieve(n)
-    return [i for i in range(2, n + 1) if sieve[i]]
+    if n < 11:
+        return [p for p in (2, 3, 5, 7) if p <= n]
+    sieve = _sieve(n, 2)
+    primes = [2] * (sieve.count(1) + 2)
+    primes[1] = 3
+    primes[2] = 5
+    j = 3
+    i = 0
+    end = len(sieve)
+    while i + 14 < end:
+        primes[j] = (i << 1) + 1
+        j += sieve[i]
+        primes[j] = (i << 1) + 7
+        j += sieve[i + 3]
+        primes[j] = (i << 1) + 11
+        j += sieve[i + 5]
+        primes[j] = (i << 1) + 13
+        j += sieve[i + 6]
+        primes[j] = (i << 1) + 17
+        j += sieve[i + 8]
+        primes[j] = (i << 1) + 19
+        j += sieve[i + 9]
+        primes[j] = (i << 1) + 23
+        j += sieve[i + 11]
+        primes[j] = (i << 1) + 29
+        j += sieve[i + 14]
+        i += 15
+    for k in range(max(i, 3), end):
+        if sieve[k]:
+            primes[j] = (k << 1) + 1
+            j += 1
+    primes.pop()
+    return primes
 
 
 def smallest_prime_factors(n: int) -> list[int]:
@@ -92,20 +131,14 @@ def smallest_prime_factors(n: int) -> list[int]:
     Space:
         O(n), including the result.
     """
-    if n < 1:
-        return [0] * (n + 1)
     spf = list(range(n + 1))
-    spf[0] = 0
-    spf[1] = 1
-    p = 2
-    while p * p <= n:
-        if spf[p] == p:
-            multiple = p * p
-            while multiple <= n:
-                if spf[multiple] == multiple:
-                    spf[multiple] = p
-                multiple += p
-        p += 1
+    primes = enumerate_primes(isqrt(n))
+    for j in range(len(primes) - 1, 0, -1):
+        p = primes[j]
+        for i in range(p * p, n + 1, p << 1):
+            spf[i] = p
+    for i in range(4, n + 1, 2):
+        spf[i] = 2
     return spf
 
 
