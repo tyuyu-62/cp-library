@@ -79,8 +79,11 @@ class LazySegmentTree:
         data = self._data
         data[size:size + len(seq)] = seq
         op = self._op
+        lazy = self._lazy
+        id_ = self._id
         i = size - 1
         while i:
+            lazy[i] = id_
             data[i] = op(data[i << 1], data[i << 1 | 1])
             i -= 1
 
@@ -122,11 +125,15 @@ class LazySegmentTree:
             O(1) auxiliary space, excluding callbacks.
         """
         node = i + self._size
-        h = self._log
-        while h:
-            self._push(node >> h, 1 << (h - 1))
-            h -= 1
-        return self._data[node]
+        value = self._data[node]
+        lazy = self._lazy
+        id_ = self._id
+        while node > 1:
+            node >>= 1
+            action = lazy[node]
+            if action != id_:
+                value = self._mapping(action, value, 1)
+        return value
 
     def prod(self, L: int, R: int):
         """Return the product of values[L:R].
@@ -142,6 +149,9 @@ class LazySegmentTree:
         """
         if L >= R:
             return self._e
+        data = self._data
+        if L == 0 and R == self._N:
+            return data[1]
         size = self._size
         L += size
         R += size
@@ -151,7 +161,6 @@ class LazySegmentTree:
             self._push(L >> h, child_length)
             self._push((R - 1) >> h, child_length)
             h -= 1
-        data = self._data
         op = self._op
         value_left = self._e
         value_right = self._e
@@ -181,6 +190,9 @@ class LazySegmentTree:
         if L >= R:
             return
         size = self._size
+        if L == 0 and R == size:
+            self.all_apply(x)
+            return
         data = self._data
         lazy = self._lazy
         mapping = self._mapping
@@ -214,23 +226,15 @@ class LazySegmentTree:
             segment_length <<= 1
 
         op = self._op
-        left_height = (left0 & -left0).bit_length()
-        right_height = (right0 & -right0).bit_length()
-        i = 1
-        while i <= self._log:
+        shared = left0 >> (left0 ^ right0).bit_length()
+        left0 >>= (left0 & -left0).bit_length()
+        right0 >>= (right0 & -right0).bit_length()
+        while left0 > shared:
+            data[left0] = op(data[left0 << 1], data[left0 << 1 | 1])
             left0 >>= 1
+        while right0:
+            data[right0] = op(data[right0 << 1], data[right0 << 1 | 1])
             right0 >>= 1
-            if i >= left_height:
-                data[left0] = op(
-                    data[left0 << 1],
-                    data[left0 << 1 | 1],
-                )
-            if i >= right_height:
-                data[right0] = op(
-                    data[right0 << 1],
-                    data[right0 << 1 | 1],
-                )
-            i += 1
 
     def all_prod(self):
         """Return the product of all elements.
@@ -293,13 +297,13 @@ class LazySegmentTree:
         op = self._op
         l += size
         h = self._log
-        while h:
+        low = (l & -l).bit_length()
+        while h >= low:
             self._push(l >> h, 1 << (h - 1))
             h -= 1
         result = self._e
         while True:
-            while l & 1 == 0:
-                l >>= 1
+            l >>= (l & -l).bit_length() - 1
             value = op(result, data[l])
             if not f(value):
                 child_length = size >> l.bit_length()
@@ -342,14 +346,13 @@ class LazySegmentTree:
         op = self._op
         r += size
         h = self._log
-        while h:
-            self._push((r - 1) >> h, 1 << (h - 1))
+        low = (r & -r).bit_length()
+        while h >= low:
+            self._push(r >> h, 1 << (h - 1))
             h -= 1
         result = self._e
         while True:
-            r -= 1
-            while r > 1 and r & 1:
-                r >>= 1
+            r = (r >> ((r & -r).bit_length() - 1)) - 1 or 1
             value = op(data[r], result)
             if not f(value):
                 child_length = size >> r.bit_length()
@@ -443,29 +446,21 @@ class LazySegmentTree:
         return str(data[size:size + self._N])
 
     def _push(self, i: int, child_length: int) -> None:
-        if self._lazy[i] == self._id:
+        lazy = self._lazy
+        action = lazy[i]
+        id_ = self._id
+        if action == id_:
             return
         child = i << 1
-        self._data[child] = self._mapping(
-            self._lazy[i],
-            self._data[child],
-            child_length,
-        )
-        self._data[child | 1] = self._mapping(
-            self._lazy[i],
-            self._data[child | 1],
-            child_length,
-        )
+        data = self._data
+        mapping = self._mapping
+        data[child] = mapping(action, data[child], child_length)
+        data[child + 1] = mapping(action, data[child + 1], child_length)
         if child < self._size:
-            self._lazy[child] = self._composition(
-                self._lazy[i],
-                self._lazy[child],
-            )
-            self._lazy[child | 1] = self._composition(
-                self._lazy[i],
-                self._lazy[child | 1],
-            )
-        self._lazy[i] = self._id
+            composition = self._composition
+            lazy[child] = composition(action, lazy[child])
+            lazy[child + 1] = composition(action, lazy[child + 1])
+        lazy[i] = id_
 
 def op(a, b):
     return a + b

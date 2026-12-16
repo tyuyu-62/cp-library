@@ -65,8 +65,8 @@ class SegmentTree:
         i += self._size
         data[i] = x
         while i > 1:
+            data[i >> 1] = op(data[i & -2], data[i | 1])
             i >>= 1
-            data[i] = op(data[i << 1], data[i << 1 | 1])
 
     def prod(self, l: int, r: int):
         """Return the product of values[l:r].
@@ -80,12 +80,36 @@ class SegmentTree:
         Space:
             O(1) auxiliary space, excluding callbacks.
         """
-        data = self._data
-        op = self._op
+        if l == 0 and r == self._N:
+            return self._data[1]
+        width = r - l
+        if ((width + (width >> 5)) ^ width) <= width:
+            return self._prod_blocks(l, r)
         l += self._size
         r += self._size
-        vl = self._e
-        vr = self._e
+        op = self._op
+        data = self._data
+        vl = data[l] if l & 1 else self._e
+        vr = data[r - 1] if r & 1 else self._e
+        l = (l + 1) >> 1
+        r >>= 1
+        while l + 2 < r:
+            if l & 1:
+                vl = op(vl, data[l])
+                l += 1
+            if r & 1:
+                r -= 1
+                vr = op(data[r], vr)
+            l >>= 1
+            r >>= 1
+            if l & 1:
+                vl = op(vl, data[l])
+                l += 1
+            if r & 1:
+                r -= 1
+                vr = op(data[r], vr)
+            l >>= 1
+            r >>= 1
         while l < r:
             if l & 1:
                 vl = op(vl, data[l])
@@ -96,6 +120,31 @@ class SegmentTree:
             l >>= 1
             r >>= 1
         return op(vl, vr)
+
+    def _prod_blocks(self, l, r):
+        if l == r:
+            return self._e
+        data = self._data
+        op = self._op
+        l += self._size
+        r += self._size
+        shift = (l ^ r).bit_length() - 1
+        mid = r >> shift << shift
+        shift = (mid - l).bit_length() - 1
+        node = (mid >> shift) - 1
+        value = data[node]
+        pos = node << shift
+        while l < pos:
+            shift = (pos - l).bit_length() - 1
+            node = (pos >> shift) - 1
+            value = op(data[node], value)
+            pos -= 1 << shift
+        while mid < r:
+            shift = (r - mid).bit_length() - 1
+            node = mid >> shift
+            value = op(value, data[node])
+            mid += 1 << shift
+        return value
 
     def all_prod(self):
         """Return the product of all elements.
@@ -150,16 +199,17 @@ class SegmentTree:
         l += size
         res = self._e
         while True:
-            while l & 1 == 0:
-                l >>= 1
-            if not f(op(res, data[l])):
+            l >>= (l & -l).bit_length() - 1
+            val = op(res, data[l])
+            if not f(val):
                 while l < size:
                     l <<= 1
-                    if f(op(res, data[l])):
-                        res = op(res, data[l])
+                    val = op(res, data[l])
+                    if f(val):
+                        res = val
                         l += 1
                 return l - size
-            res = op(res, data[l])
+            res = val
             l += 1
             if l & (-l) == l:
                 break
@@ -190,17 +240,17 @@ class SegmentTree:
         r += size
         res = self._e
         while True:
-            r -= 1
-            while r > 1 and r & 1:
-                r >>= 1
-            if not f(op(data[r], res)):
+            r = (r >> ((r & -r).bit_length() - 1)) - 1 or 1
+            val = op(data[r], res)
+            if not f(val):
                 while r < size:
                     r = (r << 1) | 1
-                    if f(op(data[r], res)):
-                        res = op(data[r], res)
+                    val = op(data[r], res)
+                    if f(val):
+                        res = val
                         r -= 1
                 return r + 1 - size
-            res = op(data[r], res)
+            res = val
             if r & (-r) == r:
                 break
         return 0
