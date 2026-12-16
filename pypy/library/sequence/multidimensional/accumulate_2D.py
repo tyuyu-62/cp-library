@@ -14,17 +14,32 @@ def acc_2d(seq: list[list[int]]) -> list[list[int]]:
     Space:
         O((H + 1)(W + 1)), including the result.
     """
-    h = len(seq)
     w = len(seq[0])
-    res = [[0] * (w + 1) for _ in range(h + 1)]
-    for i in range(1, h + 1):
-        previous_row = res[i - 1]
-        current_row = res[i]
+    if not w:
+        return [[0] for _ in range(len(seq) + 1)]
+    previous_row = [0] * (w + 1)
+    res = [previous_row] * (len(seq) + 1)
+    for i in range(1, len(seq) + 1):
         source_row = seq[i - 1]
+        current_row = [0] * (w + 1)
         row_sum = 0
-        for j in range(1, w + 1):
+        j = 1
+        while j + 3 <= w:
             row_sum += source_row[j - 1]
             current_row[j] = previous_row[j] + row_sum
+            row_sum += source_row[j]
+            current_row[j + 1] = previous_row[j + 1] + row_sum
+            row_sum += source_row[j + 1]
+            current_row[j + 2] = previous_row[j + 2] + row_sum
+            row_sum += source_row[j + 2]
+            current_row[j + 3] = previous_row[j + 3] + row_sum
+            j += 4
+        while j <= w:
+            row_sum += source_row[j - 1]
+            current_row[j] = previous_row[j] + row_sum
+            j += 1
+        res[i] = current_row
+        previous_row = current_row
     return res
 
 def sum_2d(seq: list[list[int]], i: int, j: int, h: int, w: int) -> int:
