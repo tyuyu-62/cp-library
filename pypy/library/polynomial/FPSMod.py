@@ -7,6 +7,7 @@ zero polynomials are [], and FPS operations preserve their requested length.
 Internal CRT convolution supports primes up to 2**31-1 and length up to 2**24.
 """
 
+import heapq
 from math import isqrt
 import random
 
@@ -28,14 +29,11 @@ def _make_ntt_info(mod: int, primitive_root: int):
         roots[i] = roots[i + 1] * roots[i + 1] % mod
         inverse_roots[i] = inverse_roots[i + 1] * inverse_roots[i + 1] % mod
     rate2 = [0] * (rank + 1)
-    inverse_rate2 = [0] * (rank + 1)
     product = 1
-    inverse_product = 1
-    for i in range(rank - 1):
-        rate2[i + 1] = roots[i + 2] * product % mod
-        inverse_rate2[i + 1] = inverse_roots[i + 2] * inverse_product % mod
+    rate2[1] = mod - 1
+    for i in range(rank - 2):
+        rate2[i + 2] = -roots[i + 2] * product % mod
         product = product * inverse_roots[i + 2] % mod
-        inverse_product = inverse_product * roots[i + 2] % mod
     rate3 = [0] * (rank + 1)
     inverse_rate3 = [0] * (rank + 1)
     product = 1
@@ -49,7 +47,6 @@ def _make_ntt_info(mod: int, primitive_root: int):
         roots[2],
         inverse_roots[2],
         tuple(rate2),
-        tuple(inverse_rate2),
         tuple(rate3),
         tuple(inverse_rate3),
     )
@@ -59,106 +56,154 @@ _NTT_INFO = {
     _P1: _make_ntt_info(_P1, 11),
     _P2: _make_ntt_info(_P2, 3),
     _P3: _make_ntt_info(_P3, 3),
+    998244353: _make_ntt_info(998244353, 3),
 }
 
 
-def _ntt(a: list[int], mod: int, invert: bool) -> None:
+def _specialize_mod(mod):
+    if mod == 998244353:
+        return 998244353
+    if mod == 1000000007:
+        return 1000000007
+    return mod
+
+
+def _ntt(a: list[int], mod: int) -> None:
     n = len(a)
     h = (n - 1).bit_length()
-    imag, inverse_imag, rate2, inverse_rate2, rate3, inverse_rate3 = _NTT_INFO[mod]
-    if not invert:
-        length = 0
-        while length < h:
-            if h - length == 1:
-                half = 1 << h - length - 1
-                rotation = 1
-                for block in range(1 << length):
-                    offset = block << h - length
-                    for i in range(half):
-                        left = a[offset + i]
-                        right = a[offset + half + i] * rotation
-                        a[offset + i] = (left + right) % mod
-                        a[offset + half + i] = (left - right) % mod
-                    rotation = rotation * rate2[(~block & -~block).bit_length()] % mod
-                length += 1
-            else:
-                quarter = 1 << h - length - 2
-                rotation = 1
-                for block in range(1 << length):
-                    rotation2 = rotation * rotation % mod
-                    rotation3 = rotation2 * rotation % mod
-                    offset = block << h - length
-                    for i in range(quarter):
-                        a0 = a[offset + i]
-                        a1 = a[offset + quarter + i] * rotation
-                        a2 = a[offset + quarter * 2 + i] * rotation2
-                        a3 = a[offset + quarter * 3 + i] * rotation3
-                        imaginary = (a1 - a3) % mod * imag
-                        a[offset + i] = (a0 + a2 + a1 + a3) % mod
-                        a[offset + quarter + i] = (a0 + a2 - a1 - a3) % mod
-                        a[offset + quarter * 2 + i] = (a0 - a2 + imaginary) % mod
-                        a[offset + quarter * 3 + i] = (a0 - a2 - imaginary) % mod
-                    rotation = rotation * rate3[(~block & -~block).bit_length()] % mod
-                length += 2
-        return
-    length = h
-    while length:
-        if length == 1:
-            half = 1 << h - length
-            rotation = 1
-            for block in range(1 << length - 1):
-                offset = block << h - length + 1
-                for i in range(half):
-                    left = a[offset + i]
-                    right = a[offset + half + i]
-                    a[offset + i] = (left + right) % mod
-                    a[offset + half + i] = (left - right) * rotation % mod
-                rotation = (
-                    rotation * inverse_rate2[(~block & -~block).bit_length()] % mod
-                )
-            length -= 1
-        else:
-            quarter = 1 << h - length
-            rotation = 1
-            for block in range(1 << length - 2):
-                rotation2 = rotation * rotation % mod
-                rotation3 = rotation2 * rotation % mod
-                offset = block << h - length + 2
-                for i in range(quarter):
-                    a0 = a[offset + i]
-                    a1 = a[offset + quarter + i]
-                    a2 = a[offset + quarter * 2 + i]
-                    a3 = a[offset + quarter * 3 + i]
-                    imaginary = (a2 - a3) * inverse_imag % mod
-                    a[offset + i] = (a0 + a1 + a2 + a3) % mod
-                    a[offset + quarter + i] = (a0 - a1 + imaginary) * rotation % mod
-                    a[offset + quarter * 2 + i] = (a0 + a1 - a2 - a3) * rotation2 % mod
-                    a[offset + quarter * 3 + i] = (
-                        (a0 - a1 - imaginary) * rotation3 % mod
-                    )
-                rotation = (
-                    rotation * inverse_rate3[(~block & -~block).bit_length()] % mod
-                )
-            length -= 2
+    imag, _, _, rate3, _ = _NTT_INFO[mod]
+    length = h & 1
+    if length:
+        half = n >> 1
+        for i in range(half):
+            mod = _specialize_mod(mod)
+            left = a[i]
+            right = a[i + half]
+            a[i] = (left + right) % mod
+            a[i + half] = (left - right) % mod
+    while length < h - 2:
+        quarter = 1 << h - length - 2
+        rotation = 1
+        for block in range(1 << length):
+            rotation2 = rotation * rotation % mod
+            rotation3 = rotation2 * rotation % mod
+            offset = block << h - length
+            for i in range(quarter):
+                mod = _specialize_mod(mod)
+                a0 = a[offset + i]
+                a1 = a[offset + quarter + i] * rotation
+                a2 = a[offset + quarter * 2 + i] * rotation2
+                a3 = a[offset + quarter * 3 + i] * rotation3
+                imaginary = (a1 - a3) % mod * imag
+                a[offset + i] = (a0 + a2 + a1 + a3) % mod
+                a[offset + quarter + i] = (a0 + a2 - a1 - a3) % mod
+                a[offset + quarter * 2 + i] = (a0 - a2 + imaginary) % mod
+                a[offset + quarter * 3 + i] = (a0 - a2 - imaginary) % mod
+            rotation = rotation * rate3[(~block & -~block).bit_length()] % mod
+        length += 2
 
 
-def _convolution_prime(
-    a: list[int], b: list[int], size: int, result_size: int, mod: int
-) -> list[int]:
+def _ntt_inv(a, mod, log_block=2):
     n = len(a)
-    x = [value % mod for value in a] + [0] * (size - n)
-    _ntt(x, mod, False)
+    h = (n - 1).bit_length()
+    _, inverse_imag, _, _, inverse_rate3 = _NTT_INFO[mod]
+    length = h - log_block
+    while length > 1:
+        quarter = 1 << h - length
+        rotation = 1
+        for block in range(1 << length - 2):
+            rotation2 = rotation * rotation % mod
+            rotation3 = rotation2 * rotation % mod
+            offset = block << h - length + 2
+            for i in range(quarter):
+                mod = _specialize_mod(mod)
+                a0 = a[offset + i]
+                a1 = a[offset + quarter + i]
+                a2 = a[offset + quarter * 2 + i]
+                a3 = a[offset + quarter * 3 + i]
+                imaginary = (a2 - a3) * inverse_imag % mod
+                a[offset + i] = (a0 + a1 + a2 + a3) % mod
+                a[offset + quarter + i] = (a0 - a1 + imaginary) * rotation % mod
+                a[offset + quarter * 2 + i] = (a0 + a1 - a2 - a3) * rotation2 % mod
+                a[offset + quarter * 3 + i] = (
+                    (a0 - a1 - imaginary) * rotation3 % mod
+                )
+            rotation = (
+                rotation * inverse_rate3[(~block & -~block).bit_length()] % mod
+            )
+        length -= 2
+    if length:
+        half = n >> 1
+        for i in range(half):
+            mod = _specialize_mod(mod)
+            left = a[i]
+            right = a[i + half]
+            a[i] = (left + right) % mod
+            a[i + half] = (left - right) % mod
+
+
+def _multiply_blocks(x, y, mod):
+    rate = _NTT_INFO[mod][2]
+    root = 1
+    for block, i in enumerate(range(0, len(x), 4)):
+        mod = _specialize_mod(mod)
+        a0 = x[i]
+        a1 = x[i + 1]
+        a2 = x[i + 2]
+        a3 = x[i + 3]
+        b0 = y[i]
+        b1 = y[i + 1]
+        b2 = y[i + 2]
+        b3 = y[i + 3]
+        x[i] = (a0 * b0 + root * ((a1 * b3 + a2 * b2 + a3 * b1) % mod)) % mod
+        x[i + 1] = (a0 * b1 + a1 * b0 + root * ((a2 * b3 + a3 * b2) % mod)) % mod
+        x[i + 2] = (a0 * b2 + a1 * b1 + a2 * b0 + root * (a3 * b3 % mod)) % mod
+        x[i + 3] = (a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0) % mod
+        root = root * rate[(~block & -~block).bit_length()] % mod
+
+
+def _convolution_overlap(a, b, size, mod):
+    overlap = len(a) - 1
+    step = size - overlap
+    inverse = mod - (mod - 1) // (size >> 2)
+    x = [v * inverse % mod for v in a]
+    x += [0] * (size - len(a))
+    _ntt(x, mod)
+    result = []
+    length = len(b) + overlap
+    for start in range(0, length, step):
+        if start:
+            y = [v % mod for v in b[start - overlap:start + step]]
+        else:
+            y = [0] * overlap + [v % mod for v in b[:step]]
+        y += [0] * (size - len(y))
+        _ntt(y, mod)
+        _multiply_blocks(y, x, mod)
+        _ntt_inv(y, mod)
+        result.extend(y[overlap:overlap + min(step, length - start)])
+    return result
+
+
+def _convolution_prime(a, b, size, result_size, mod):
+    if len(b) >= max(4096, 16 * len(a)):
+        return _convolution_overlap(a, b, 8 << (len(a) - 1).bit_length(), mod)
+    x = [v % mod for v in a]
+    x += [0] * (size - len(a))
+    _ntt(x, mod)
     if a is b:
-        for i in range(size):
-            x[i] = x[i] * x[i] % mod
+        y = x
     else:
-        y = [value % mod for value in b] + [0] * (size - len(b))
-        _ntt(y, mod, False)
-        for i in range(size):
-            x[i] = x[i] * y[i] % mod
-    _ntt(x, mod, True)
-    inverse = pow(size, mod - 2, mod)
-    return [x[i] * inverse % mod for i in range(result_size)]
+        y = [v % mod for v in b]
+        y += [0] * (size - len(b))
+        _ntt(y, mod)
+    _multiply_blocks(x, y, mod)
+    del y
+    _ntt_inv(x, mod)
+    inverse = mod - (mod - 1) // (size >> 2)
+    del x[result_size:]
+    for i in range(result_size):
+        x[i] = x[i] * inverse % mod
+    return x
 
 
 def _convolution(a: list[int], b: list[int], mod: int) -> list[int]:
@@ -166,33 +211,67 @@ def _convolution(a: list[int], b: list[int], mod: int) -> list[int]:
     m = len(b)
     if not n or not m:
         return []
-    if mod == 1:
-        return [0] * (n + m - 1)
-    if min(n, m) <= 60:
-        result = [0] * (n + m - 1)
+    if n > m:
+        a, b = b, a
+        n, m = m, n
+    if n == 1:
+        return [a[0] * v % mod for v in b]
+    result_size = n + m - 1
+    if n <= 60:
+        result = [0] * result_size
+        chunk = 7 if mod <= 1 << 30 else 1
         for i in range(n):
             x = a[i]
-            for j in range(m):
-                result[i + j] += x * b[j]
-        return [x % mod for x in result]
-    result_size = n + m - 1
+            if i & chunk:
+                for j in range(m):
+                    result[i + j] += x * b[j]
+            else:
+                for j in range(m):
+                    result[i + j] = (result[i + j] + x * b[j]) % mod
+        for i in range(result_size):
+            result[i] %= mod
+        return result
     size = 1 << (result_size - 1).bit_length()
-    if mod == _P1:
-        return _convolution_prime(a, b, size, result_size, _P1)
-    if mod == _P2:
-        return _convolution_prime(a, b, size, result_size, _P2)
-    if mod == _P3:
-        return _convolution_prime(a, b, size, result_size, _P3)
+    excess = result_size - (size >> 1)
+    if excess <= 16 and m < max(4096, 16 * n):
+        size >>= 1
+        result = _transform_product(a, b, size, size, mod)
+        for i in range(excess):
+            top = 0
+            for j in range(excess - i):
+                top += a[n - 1 - j] * b[m - excess + i + j]
+            top %= mod
+            result[i] = (result[i] - top) % mod
+            result.append(top)
+        return result
+    return _transform_product(a, b, size, result_size, mod)
+
+
+def _native_ntt(mod, size):
+    return mod in (_P1, _P2, _P3) or (mod == 998244353 and size <= 1 << 23)
+
+
+def _transform_product(a, b, size, result_size, mod):
+    if _native_ntt(mod, size):
+        return _convolution_prime(a, b, size, result_size, mod)
+    bound = len(a) * (mod - 1) ** 2
     c1 = _convolution_prime(a, b, size, result_size, _P1)
+    if bound < _P1:
+        return [v % mod for v in c1]
     c2 = _convolution_prime(a, b, size, result_size, _P2)
+    if bound < _P12:
+        for i in range(result_size):
+            t = (c2[i] - c1[i]) * _INV_P1_MOD_P2 % _P2
+            c1[i] = (c1[i] + _P1 * t) % mod
+        return c1
     c3 = _convolution_prime(a, b, size, result_size, _P3)
-    result = [0] * result_size
+    scale = _P12 % mod
     for i in range(result_size):
         t = (c2[i] - c1[i]) * _INV_P1_MOD_P2 % _P2
         value = c1[i] + _P1 * t
-        u = (c3[i] - value) * _INV_P12_MOD_P3 % _P3
-        result[i] = (value + _P12 * u) % mod
-    return result
+        u = (c3[i] - value % _P3) * _INV_P12_MOD_P3 % _P3
+        c1[i] = (value + scale * u) % mod
+    return c1
 
 
 def fps_add(a: list[int], b: list[int], mod: int = 998244353) -> list[int]:
@@ -281,7 +360,7 @@ def fps_mul(
     Constraints:
         mod is prime and 2 <= mod <= 2**31-1.
         Input coefficient lists contain integers in [0, mod).
-        deg >= -1; -1 uses the first series length.
+        deg >= -1. Use -1 for the full product.
         Every internal convolution has output length <= 2**24.
 
     Time:
@@ -303,10 +382,11 @@ def fps_mul(
         if len(b) > deg:
             b = b[:deg]
         result = _convolution(a, b, mod)
-    if len(result) < deg:
+    if len(result) > deg:
+        del result[deg:]
+    elif len(result) < deg:
         result += [0] * (deg - len(result))
-        return result
-    return result[:deg]
+    return result
 
 
 def fps_div(
@@ -987,14 +1067,12 @@ def lagrange_interpolation(
     if x <= d:
         return values[x]
     result = values[0]
-    product = factorial = 1
+    weight = factorial = 1
     for i in range(1, d + 1):
-        product = product * (x - i + 1) % mod
+        mod = _specialize_mod(mod)
+        weight = weight * ((x - i + 1) * (d - i + 1) % mod) % mod
         factorial = factorial * (d - i + 1) % mod
-        result = (
-            result * (i - x) % mod * i
-            + values[i] * product % mod * factorial
-        ) % mod
+        result = (result * (i * (i - x) % mod) + values[i] * weight) % mod
     return result * pow(factorial * factorial % mod, mod - 2, mod) % mod
 
 
@@ -1163,12 +1241,32 @@ def berlekamp_massey(sequence: list[int], mod: int = 998244353) -> list[int]:
     shift = 1
     inverse_discrepancy = 1
     for index, term in enumerate(sequence):
-        discrepancy = term % mod
+        discrepancy = term
         i = 1
+        if mod <= 1 << 30:
+            while i + 7 <= degree:
+                discrepancy = (
+                    discrepancy
+                    + current[i] * sequence[index - i]
+                    + current[i + 1] * sequence[index - i - 1]
+                    + current[i + 2] * sequence[index - i - 2]
+                    + current[i + 3] * sequence[index - i - 3]
+                    + current[i + 4] * sequence[index - i - 4]
+                    + current[i + 5] * sequence[index - i - 5]
+                    + current[i + 6] * sequence[index - i - 6]
+                    + current[i + 7] * sequence[index - i - 7]
+                ) % mod
+                i += 8
+        else:
+            while i + 1 <= degree:
+                discrepancy = (
+                    discrepancy
+                    + current[i] * sequence[index - i]
+                    + current[i + 1] * sequence[index - i - 1]
+                ) % mod
+                i += 2
         while i <= degree:
             discrepancy += current[i] * sequence[index - i]
-            if i & 7 == 0:
-                discrepancy %= mod
             i += 1
         discrepancy %= mod
         if not discrepancy:
@@ -1181,6 +1279,7 @@ def berlekamp_massey(sequence: list[int], mod: int = 998244353) -> list[int]:
         if len(current) < required:
             current += [0] * (required - len(current))
         for i, value in enumerate(previous):
+            mod = _specialize_mod(mod)
             current[i + shift] = (current[i + shift] - factor * value) % mod
         if degree * 2 <= index:
             degree = index + 1 - degree
@@ -1555,13 +1654,51 @@ def fps_inv(a: list[int], deg: int = -1, mod: int = 998244353) -> list[int]:
         deg = len(a)
     if not deg:
         return []
-    result = [pow(a[0], -1, mod)]
+    first = pow(a[0], -1, mod)
+    terms = min(deg, len(a))
+    while terms > 1 and not a[terms - 1]:
+        terms -= 1
+    if terms == 1:
+        return [first] + [0] * (deg - 1)
+    result = [first]
+    chunk = 7 if mod <= 1 << 30 else 1
     while len(result) < deg:
-        size = min(2 * len(result), deg)
-        product = fps_mul(a[:size], result, size, mod)
-        product = [-value % mod for value in product]
-        product[0] = (product[0] + 2) % mod
-        result = fps_mul(result, product, size, mod)
+        length = len(result)
+        size = length << 1
+        limit = min(size, deg)
+        if length < 64 or terms <= 64 or limit - length <= 16:
+            for i in range(length, limit):
+                value = 0
+                for j in range(1, min(i + 1, terms)):
+                    value += a[j] * result[i - j]
+                    if j & chunk == 0:
+                        value %= mod
+                result.append(-value % mod * first % mod)
+            continue
+        if _native_ntt(mod, size):
+            f = a[:min(terms, size)]
+            f += [0] * (size - len(f))
+            g = result + [0] * length
+            _ntt(f, mod)
+            _ntt(g, mod)
+            _multiply_blocks(f, g, mod)
+            _ntt_inv(f, mod)
+            f[:length] = [0] * length
+            _ntt(f, mod)
+            _multiply_blocks(f, g, mod)
+            _ntt_inv(f, mod)
+            inverse = mod - (mod - 1) // (size >> 2)
+            scale = -inverse * inverse % mod
+            result.extend([f[i] * scale % mod for i in range(length, limit)])
+        else:
+            if terms > length:
+                product = _transform_product(result, a[:min(terms, size)], size, limit, mod)
+            else:
+                product = _convolution(a[:terms], result, mod)
+            high = product[length:limit]
+            need = limit - length
+            correction = _convolution(high, result[:need], mod)
+            result.extend([-correction[i] % mod for i in range(need)])
     return result
 
 
@@ -1797,6 +1934,62 @@ def _multipoint_evaluation_geometric_nonzero(polynomial, first, ratio, count, mo
     return result
 
 
+def _bostan_step(p, q, odd, size, mod):
+    x = p + [0] * (size - len(p))
+    y = q + [0] * (size - len(q))
+    _ntt(x, mod)
+    _ntt(y, mod)
+    rate = _NTT_INFO[mod][2]
+    root = 1
+    for block, i in enumerate(range(0, size, 4)):
+        p0 = x[i]
+        p1 = x[i + 1]
+        p2 = x[i + 2]
+        p3 = x[i + 3]
+        q0 = y[i]
+        q1 = y[i + 1]
+        q2 = y[i + 2]
+        q3 = y[i + 3]
+        j = i >> 1
+        if odd:
+            x[j] = (p1 * q0 - p0 * q1 + root * ((p3 * q2 - p2 * q3) % mod)) % mod
+            x[j + 1] = (p3 * q0 - p2 * q1 + p1 * q2 - p0 * q3) % mod
+        else:
+            x[j] = (p0 * q0 + root * ((p2 * q2 - p1 * q3 - p3 * q1) % mod)) % mod
+            x[j + 1] = (p2 * q0 - p1 * q1 + p0 * q2 - root * (p3 * q3 % mod)) % mod
+        y[j] = (q0 * q0 + root * ((q2 * q2 - 2 * q1 * q3) % mod)) % mod
+        y[j + 1] = (2 * q0 * q2 - q1 * q1 - root * (q3 * q3 % mod)) % mod
+        root = root * rate[(~block & -~block).bit_length()] % mod
+    del x[size >> 1:]
+    del y[size >> 1:]
+    _ntt_inv(x, mod, 1)
+    _ntt_inv(y, mod, 1)
+    del x[len(q) - 1:]
+    del y[len(q):]
+    return x, y
+
+
+def _bostan_crt(p, q, odd, size, mod):
+    a = _bostan_step(p, q, odd, size, _P1)
+    b = _bostan_step(p, q, odd, size, _P2)
+    c = _bostan_step(p, q, odd, size, _P3)
+    inv1 = _P1 - (_P1 - 1) // (size >> 2)
+    inv2 = _P2 - (_P2 - 1) // (size >> 2)
+    inv3 = _P3 - (_P3 - 1) // (size >> 2)
+    scale = _P12 % mod
+    for x, y, z in zip(a, b, c):
+        for i in range(len(x)):
+            u = x[i] * inv1 % _P1
+            v = y[i] * inv2 % _P2
+            w = z[i] * inv3 % _P3
+            value = u + _P1 * ((v - u) * _INV_P1_MOD_P2 % _P2)
+            high = (w - value % _P3) * _INV_P12_MOD_P3 % _P3
+            if high > _P3 >> 1:
+                high -= _P3
+            x[i] = (value + scale * high) % mod
+    return a
+
+
 def bostan_mori(
     numerator: list[int], denominator: list[int], k: int, mod: int = 998244353
 ) -> int:
@@ -1813,16 +2006,30 @@ def bostan_mori(
 
     Space:
         O(N), excluding inputs and output; N denotes the working coefficient length."""
-    numerator = numerator.copy()
-    denominator = denominator.copy()
-    while k:
-        negative = [
-            (-value if i & 1 else value) % mod for i, value in enumerate(denominator)
-        ]
-        numerator = _convolution(numerator, negative, mod)[k & 1 :: 2]
-        denominator = _convolution(denominator, negative, mod)[::2]
-        k >>= 1
-    return numerator[0] * pow(denominator[0], -1, mod) % mod if numerator else 0
+    if not numerator:
+        return 0
+    size = 2 << (len(denominator) - 1).bit_length()
+    if len(denominator) > 60 and _native_ntt(mod, size):
+        while k >= len(denominator):
+            numerator, denominator = _bostan_step(numerator, denominator, k & 1, size, mod)
+            k >>= 1
+    elif len(denominator) > 60 and len(denominator) * (mod - 1) ** 2 >= _P12:
+        while k >= len(denominator):
+            numerator, denominator = _bostan_crt(numerator, denominator, k & 1, size, mod)
+            k >>= 1
+    else:
+        while k >= len(denominator):
+            negative = denominator.copy()
+            for i in range(1, len(negative), 2):
+                negative[i] = -negative[i] % mod
+            numerator = _convolution(numerator, negative, mod)[k & 1::2]
+            denominator = _convolution(denominator, negative, mod)[::2]
+            k >>= 1
+    inverse = fps_inv(denominator, k + 1, mod)
+    result = 0
+    for i in range(min(len(numerator), k + 1)):
+        result = (result + numerator[i] * inverse[k - i]) % mod
+    return result
 
 
 def fps_sqrt(a: list[int], deg: int = -1, mod: int = 998244353) -> list[int] | None:
@@ -1886,17 +2093,55 @@ def polynomial_product(polynomials: list[list[int]], mod: int = 998244353) -> li
 
     Space:
         O(N), excluding inputs and output; N denotes the working coefficient length."""
-    queue = [_trim(polynomial.copy()) for polynomial in polynomials]
+    scale = 1
+    queue = []
+    block = []
+    for p in polynomials:
+        degree = len(p) - 1
+        while degree >= 0 and not p[degree]:
+            degree -= 1
+        if degree < 0:
+            return []
+        if not degree:
+            scale = scale * p[0] % mod
+        elif degree >= 32:
+            queue.append(p if len(p) == degree + 1 else p[:degree + 1])
+        else:
+            if len(block) + degree > 65:
+                queue.append(block)
+                block = []
+            if not block:
+                block = p[:degree + 1]
+            elif degree == 1:
+                a, b = p[0], p[1]
+                block.append(block[-1] * b % mod)
+                for j in range(len(block) - 2, 0, -1):
+                    block[j] = (block[j] * a + block[j - 1] * b) % mod
+                block[0] = block[0] * a % mod
+            else:
+                block = _convolution(block, p[:degree + 1], mod)
+    if block:
+        queue.append(block)
     if not queue:
-        return [1]
-    while len(queue) > 1:
-        queue = [
-            polynomial_mul(queue[i], queue[i + 1], mod)
-            if i + 1 < len(queue)
-            else queue[i]
-            for i in range(0, len(queue), 2)
-        ]
-    return queue[0]
+        return [scale]
+    if len(queue) == 1:
+        if scale == 1:
+            return queue[0].copy()
+        return [v * scale % mod for v in queue[0]]
+    heap = [(len(p), i, p) for i, p in enumerate(queue)]
+    heapq.heapify(heap)
+    index = len(queue)
+    del queue
+    while len(heap) > 1:
+        a = heapq.heappop(heap)[2]
+        b = heap[0][2]
+        if scale != 1:
+            a = [v * scale % mod for v in a]
+            scale = 1
+        p = _convolution(a, b, mod)
+        heapq.heapreplace(heap, (len(p), index, p))
+        index += 1
+    return heap[0][2]
 
 
 def rational_function_sum(
