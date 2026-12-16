@@ -266,10 +266,10 @@ class HLDTree:
         return self.down[r] <= index < self.down[r] + self.sub[r]
 
     def dist_table(self, s: int) -> list[int]:
-        """Return distances from start to all vertices.
+        """Return a new list of distances from s, indexed by vertex.
 
-        Ancestor-subtree differences are accumulated in Euler order.
-        The returned list is independent of the decomposition.
+        Constraints:
+            0 <= s < N and construction is complete.
 
         Time:
             O(N).
@@ -282,22 +282,42 @@ class HLDTree:
         if s == root:
             return depth[:]
         n = self.n
-        down = self.down
-        sub = self.sub
-        nxt = self.nxt
         tour = self.tour
         table = [0] * n
-        curr = s
-        while curr != root:
-            table[curr] -= 2
-            end = down[curr] + sub[curr]
-            if end < n:
-                table[tour[end]] += 2
-            curr = ~nxt[curr] if nxt[curr] < 0 else tour[down[curr] - 1]
-        offset = depth[s]
-        for v in tour:
-            offset += table[v]
-            table[v] = depth[v] + offset
+        distance = depth[s]
+        if distance < n >> 4:
+            down = self.down
+            sub = self.sub
+            nxt = self.nxt
+            curr = s
+            while curr != root:
+                table[curr] -= 2
+                end = down[curr] + sub[curr]
+                if end < n:
+                    table[tour[end]] += 2
+                curr = ~nxt[curr] if nxt[curr] < 0 else tour[down[curr] - 1]
+            offset = distance
+            for v in tour:
+                offset += table[v]
+                table[v] = depth[v] + offset
+            return table
+
+        pos = self.down[s]
+        base = distance + 2
+        low = distance
+        for i in range(pos - 1, -1, -1):
+            v = tour[i]
+            d = depth[v]
+            table[v] = base + d - 2 * low
+            if d < low:
+                low = d
+        low = distance + 1
+        for i in range(pos + 1, n):
+            v = tour[i]
+            d = depth[v]
+            if d < low:
+                low = d
+            table[v] = base + d - 2 * low
         return table
 
     def diameter(self):
