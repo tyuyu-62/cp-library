@@ -103,14 +103,16 @@ class PreparedDynamicLazySegmentTree:
                 data[child] = mapping(
                     action, data[child], length[child],
                 )
-                data[child | 1] = mapping(
-                    action, data[child | 1], length[child | 1],
-                )
+                if length[child | 1]:
+                    data[child | 1] = mapping(
+                        action, data[child | 1], length[child | 1],
+                    )
                 if child < self._size:
                     lazy[child] = composition(action, lazy[child])
-                    lazy[child | 1] = composition(
-                        action, lazy[child | 1],
-                    )
+                    if length[child | 1]:
+                        lazy[child | 1] = composition(
+                            action, lazy[child | 1],
+                        )
                 lazy[parent] = id_
             h -= 1
         data[node] = x
@@ -139,26 +141,35 @@ class PreparedDynamicLazySegmentTree:
                 data[child] = mapping(
                     action, data[child], length[child],
                 )
-                data[child | 1] = mapping(
-                    action, data[child | 1], length[child | 1],
-                )
+                if length[child | 1]:
+                    data[child | 1] = mapping(
+                        action, data[child | 1], length[child | 1],
+                    )
                 if child < size:
                     lazy[child] = composition(action, lazy[child])
-                    lazy[child | 1] = composition(
-                        action, lazy[child | 1],
-                    )
+                    if length[child | 1]:
+                        lazy[child | 1] = composition(
+                            action, lazy[child | 1],
+                        )
                 lazy[parent] = id_
             h -= 1
         return data[node]
 
     def prod(self, l: int, r: int):
-        """Return the product over coordinates [l, r) in O(log C)."""
+        """Return the product over the coordinates in [l, r).
+
+        Constraints: l and r are prepared coordinates, l <= r.
+        Time: O(log(C + 1)).
+        Space: O(1) auxiliary, excluding callbacks.
+        """
         if l >= r:
             return self._e
         index = self._index
         left = index[l]
         right = index[r]
         data = self._data
+        if left == self._size and right == left + len(index) - 1:
+            return data[1]
         lazy = self._lazy
         length = self._length
         mapping = self._mapping
@@ -166,7 +177,8 @@ class PreparedDynamicLazySegmentTree:
         id_ = self._id
         size = self._size
         h = self._log
-        while h:
+        stop = ((left | right) & -(left | right)).bit_length()
+        while h >= stop:
             left_node = left >> h
             action = lazy[left_node]
             if action != id_:
@@ -174,14 +186,16 @@ class PreparedDynamicLazySegmentTree:
                 data[child] = mapping(
                     action, data[child], length[child],
                 )
-                data[child | 1] = mapping(
-                    action, data[child | 1], length[child | 1],
-                )
+                if length[child | 1]:
+                    data[child | 1] = mapping(
+                        action, data[child | 1], length[child | 1],
+                    )
                 if child < size:
                     lazy[child] = composition(action, lazy[child])
-                    lazy[child | 1] = composition(
-                        action, lazy[child | 1],
-                    )
+                    if length[child | 1]:
+                        lazy[child | 1] = composition(
+                            action, lazy[child | 1],
+                        )
                 lazy[left_node] = id_
             right_node = (right - 1) >> h
             if right_node != left_node:
@@ -191,18 +205,20 @@ class PreparedDynamicLazySegmentTree:
                     data[child] = mapping(
                         action, data[child], length[child],
                     )
-                    data[child | 1] = mapping(
-                        action,
-                        data[child | 1],
-                        length[child | 1],
-                    )
+                    if length[child | 1]:
+                        data[child | 1] = mapping(
+                            action,
+                            data[child | 1],
+                            length[child | 1],
+                        )
                     if child < size:
                         lazy[child] = composition(
                             action, lazy[child],
                         )
-                        lazy[child | 1] = composition(
-                            action, lazy[child | 1],
-                        )
+                        if length[child | 1]:
+                            lazy[child | 1] = composition(
+                                action, lazy[child | 1],
+                            )
                     lazy[right_node] = id_
             h -= 1
         op = self._op
@@ -220,23 +236,32 @@ class PreparedDynamicLazySegmentTree:
         return op(value_left, value_right)
 
     def apply(self, l: int, r: int, action) -> None:
-        """Apply action over coordinates [l, r) in O(log C)."""
+        """Apply action to the coordinates in [l, r).
+
+        Constraints: l and r are prepared coordinates, l <= r.
+        Time: O(log(C + 1)).
+        Space: O(1) auxiliary, excluding callbacks.
+        """
         if l >= r:
             return
         index = self._index
         left = index[l]
         right = index[r]
+        size = self._size
+        if left == size and right == left + len(index) - 1:
+            self.all_apply(action)
+            return
         data = self._data
         lazy = self._lazy
         length = self._length
         mapping = self._mapping
         composition = self._composition
         id_ = self._id
-        size = self._size
         left0 = left
         right0 = right
         h = self._log
-        while h:
+        stop = ((left | right) & -(left | right)).bit_length()
+        while h >= stop:
             left_node = left >> h
             old_action = lazy[left_node]
             if old_action != id_:
@@ -244,18 +269,20 @@ class PreparedDynamicLazySegmentTree:
                 data[child] = mapping(
                     old_action, data[child], length[child],
                 )
-                data[child | 1] = mapping(
-                    old_action,
-                    data[child | 1],
-                    length[child | 1],
-                )
+                if length[child | 1]:
+                    data[child | 1] = mapping(
+                        old_action,
+                        data[child | 1],
+                        length[child | 1],
+                    )
                 if child < size:
                     lazy[child] = composition(
                         old_action, lazy[child],
                     )
-                    lazy[child | 1] = composition(
-                        old_action, lazy[child | 1],
-                    )
+                    if length[child | 1]:
+                        lazy[child | 1] = composition(
+                            old_action, lazy[child | 1],
+                        )
                 lazy[left_node] = id_
             right_node = (right - 1) >> h
             if right_node != left_node:
@@ -265,18 +292,20 @@ class PreparedDynamicLazySegmentTree:
                     data[child] = mapping(
                         old_action, data[child], length[child],
                     )
-                    data[child | 1] = mapping(
-                        old_action,
-                        data[child | 1],
-                        length[child | 1],
-                    )
+                    if length[child | 1]:
+                        data[child | 1] = mapping(
+                            old_action,
+                            data[child | 1],
+                            length[child | 1],
+                        )
                     if child < size:
                         lazy[child] = composition(
                             old_action, lazy[child],
                         )
-                        lazy[child | 1] = composition(
-                            old_action, lazy[child | 1],
-                        )
+                        if length[child | 1]:
+                            lazy[child | 1] = composition(
+                                old_action, lazy[child | 1],
+                            )
                     lazy[right_node] = id_
             h -= 1
         while left < right:
@@ -296,22 +325,16 @@ class PreparedDynamicLazySegmentTree:
                     lazy[right] = composition(action, lazy[right])
             left >>= 1
             right >>= 1
+        shared = left0 >> (left0 ^ right0).bit_length()
+        left0 >>= (left0 & -left0).bit_length()
+        right0 >>= (right0 & -right0).bit_length()
         op = self._op
-        left_height = (left0 & -left0).bit_length()
-        right_height = (right0 & -right0).bit_length()
-        h = 1
-        while h <= self._log:
+        while left0 > shared:
+            data[left0] = op(data[left0 << 1], data[left0 << 1 | 1])
             left0 >>= 1
+        while right0:
+            data[right0] = op(data[right0 << 1], data[right0 << 1 | 1])
             right0 >>= 1
-            if h >= left_height:
-                data[left0] = op(
-                    data[left0 << 1], data[left0 << 1 | 1],
-                )
-            if h >= right_height:
-                data[right0] = op(
-                    data[right0 << 1], data[right0 << 1 | 1],
-                )
-            h += 1
 
     def all_prod(self):
         """Return the product over all prepared coordinates in O(1)."""
