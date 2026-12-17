@@ -69,6 +69,113 @@ def orient(a, b, c):
     )
 
 
+def _sort_half(xs, ys, direction):
+    n = len(xs)
+    if n < 2:
+        return
+    for i in range(1, n):
+        if xs[i - 1] * ys[i] < ys[i - 1] * xs[i]:
+            break
+    else:
+        return
+    for i in range(1, n):
+        if xs[i - 1] * ys[i] > ys[i - 1] * xs[i]:
+            break
+    else:
+        xs.reverse()
+        ys.reverse()
+        return
+    size = (n >> 4) + 1
+    counts = [0] * (2 * size + 1)
+    keys = []
+    for i in range(n):
+        x, y = xs[i], ys[i]
+        key = x * direction * size // (abs(x) + abs(y)) + size
+        keys.append(key)
+        counts[key] += 1
+    if max(counts) == n and n > 48:
+        a = c = xs[0]
+        b = d = ys[0]
+        for i in range(1, n):
+            x, y = xs[i], ys[i]
+            if a * y < b * x:
+                a, b = x, y
+            if x * d < y * c:
+                c, d = x, y
+        counts[keys[0]] = 0
+        for i in range(n):
+            x, y = xs[i], ys[i]
+            left = a * y - b * x
+            right = x * d - y * c
+            key = left * (2 * size) // (left + right)
+            keys[i] = key
+            counts[key] += 1
+    start = 0
+    for i, count in enumerate(counts):
+        counts[i] = start
+        start += count
+    ax = [0] * n
+    ay = [0] * n
+    for i, key in enumerate(keys):
+        j = counts[key]
+        ax[j], ay[j] = xs[i], ys[i]
+        counts[key] = j + 1
+    left = 0
+    for right in counts:
+        if right - left > 48:
+            for i in range(left + 1, right):
+                if ax[i - 1] * ay[i] < ay[i - 1] * ax[i]:
+                    subx, suby = ax[left:right], ay[left:right]
+                    _sort_directions(subx, suby)
+                    ax[left:right], ay[left:right] = subx, suby
+                    break
+        else:
+            for i in range(left + 1, right):
+                x, y = ax[i], ay[i]
+                while i > left and ax[i - 1] * y < ay[i - 1] * x:
+                    ax[i], ay[i] = ax[i - 1], ay[i - 1]
+                    i -= 1
+                ax[i], ay[i] = x, y
+        left = right
+    xs[:], ys[:] = ax, ay
+
+
+def _sort_directions(xs, ys):
+    n = len(xs)
+    for start in range(0, n, 16):
+        for i in range(start + 1, min(n, start + 16)):
+            x, y = xs[i], ys[i]
+            while i > start and xs[i - 1] * y < ys[i - 1] * x:
+                xs[i], ys[i] = xs[i - 1], ys[i - 1]
+                i -= 1
+            xs[i], ys[i] = x, y
+    tx = [0] * (n >> 1)
+    ty = [0] * (n >> 1)
+    width = 16
+    while width < n:
+        for left in range(0, n - width, width << 1):
+            mid = left + width
+            if xs[mid - 1] * ys[mid] >= ys[mid - 1] * xs[mid]:
+                continue
+            right = min(mid + width, n)
+            for i in range(right - mid):
+                tx[i], ty[i] = xs[mid + i], ys[mid + i]
+            i, j, k = mid - 1, right - mid - 1, right - 1
+            while i >= left and j >= 0:
+                if xs[i] * ty[j] < ys[i] * tx[j]:
+                    xs[k], ys[k] = xs[i], ys[i]
+                    i -= 1
+                else:
+                    xs[k], ys[k] = tx[j], ty[j]
+                    j -= 1
+                k -= 1
+            while j >= 0:
+                xs[k], ys[k] = tx[j], ty[j]
+                j -= 1
+                k -= 1
+        width <<= 1
+
+
 def sort_by_argument(points):
     """Return a new list of points sorted by polar angle in (-pi, pi]. Zero vectors are
     placed after the nonzero vectors of angle zero, and equal-angle ordering is
@@ -78,61 +185,31 @@ def sort_by_argument(points):
         points contains integer coordinate pairs (x, y).
 
     Time:
-        O(N^2) worst case for the deterministic quicksort; typically O(N log N).
+        O(N log N), excluding integer bit costs.
 
     Space:
         O(N), including the result.
     """
-    n = len(points)
-    flat = [0] * (n << 1)
-    negative = -1
-    positive = n
+    lower_x = []
+    lower_y = []
+    upper_x = []
+    upper_y = []
+    zeros = 0
     for x, y in points:
-        if not x and not y:
-            continue
-        if y < 0 or (not y and x > 0):
-            negative += 1
-            flat[negative << 1] = x
-            flat[negative << 1 | 1] = y
+        if y < 0 or not y and x > 0:
+            lower_x.append(x)
+            lower_y.append(y)
+        elif x or y:
+            upper_x.append(x)
+            upper_y.append(y)
         else:
-            positive -= 1
-            flat[positive << 1] = x
-            flat[positive << 1 | 1] = y
-    stack = []
-    if negative >= 0:
-        stack.append((0, negative))
-    if positive < n:
-        stack.append((positive, n - 1))
-    while stack:
-        left, right = stack.pop()
-        i = left
-        j = right
-        pivot = (left + right) >> 1
-        px = flat[pivot << 1]
-        py = flat[pivot << 1 | 1]
-        while True:
-            while (
-                px * flat[i << 1 | 1] - py * flat[i << 1] < 0
-            ):
-                i += 1
-            while (
-                flat[j << 1] * py - flat[j << 1 | 1] * px < 0
-            ):
-                j -= 1
-            if i >= j:
-                break
-            ii = i << 1
-            jj = j << 1
-            flat[ii], flat[ii + 1], flat[jj], flat[jj + 1] = (
-                flat[jj], flat[jj + 1], flat[ii], flat[ii + 1]
-            )
-            i += 1
-            j -= 1
-        if left < i - 1:
-            stack.append((left, i - 1))
-        if right > j + 1:
-            stack.append((j + 1, right))
-    return [(flat[i], flat[i + 1]) for i in range(0, n << 1, 2)]
+            zeros += 1
+    _sort_half(lower_x, lower_y, 1)
+    _sort_half(upper_x, upper_y, -1)
+    result = list(zip(lower_x, lower_y))
+    result += [(0, 0)] * zeros
+    result.extend(zip(upper_x, upper_y))
+    return result
 
 
 def projection(a, b, p):
