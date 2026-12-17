@@ -162,18 +162,64 @@ class AhoCorasick:
             return child
         return 0
 
-    def add(self, pattern):
-        """Add a pattern in expected O(len(pattern) + 1); return its id.
+    def _extend(self, pattern, start, node):
+        count = len(pattern) - start
+        self._parent.extend(range(node, node + count))
+        self._link.extend([0] * count)
+        head = self._head
+        label = self._label
+        zeros = array('i', [0]) * count
+        head.extend(zeros)
+        self._sibling.extend(zeros)
+        label.extend(zeros)
+        sigma = self._sigma
+        symbols = self._symbols
+        root = self._root
+        cache = [-1] * 128 if type(pattern) is str and pattern.isascii() else None
+        for j in range(start, len(pattern)):
+            symbol = pattern[j]
+            if sigma:
+                code = symbol
+            elif cache is not None:
+                index = ord(symbol)
+                code = cache[index]
+                if code < 0:
+                    code = symbols.get(symbol, -1)
+                    if code < 0:
+                        code = len(symbols)
+                        symbols[symbol] = code
+                        root.append(0)
+                    cache[index] = code
+            else:
+                code = symbols.get(symbol, -1)
+                if code < 0:
+                    code = len(symbols)
+                    symbols[symbol] = code
+                    root.append(0)
+            head[node] = node + 1
+            node += 1
+            label[node] = code
+        return node
 
-        Integer mode requires integers in [0, sigma); invalid symbols raise
-        ValueError before insertion. Accepts one-shot iterables. Existing
-        node ids stay stable; call build() again before reading suffix links.
+    def add(self, pattern):
+        """Register the iterable pattern and return its zero-based pattern id.
+        Existing node ids stay stable. Call build() again before reading suffix links.
+
+        Constraints:
+            Symbols are hashable. In integer mode each symbol must be an integer in
+            [0, sigma), or ValueError is raised before insertion.
+
+        Time:
+            Expected O(L + 1), where L is the pattern length.
+
+        Space:
+            O(L + 1) additional space.
         """
         sigma = self._sigma
         # A registered one-symbol pattern is already a root child.
         if (isinstance(pattern, (str, bytes, bytearray, list, tuple, range))
                 and len(pattern) == 1):
-            symbol = pattern[0]
+            symbol = pattern if type(pattern) is str else pattern[0]
             if sigma:
                 if not isinstance(symbol, int) or not 0 <= symbol < sigma:
                     raise ValueError('integer-mode symbols must be in [0, sigma)')
@@ -202,7 +248,10 @@ class AhoCorasick:
         symbols = self._symbols
         root = self._root
         branches = self._branches
-        for symbol in pattern:
+        bulk = 0
+        if self._next is None and type(pattern) in (str, bytes, bytearray, list, tuple, range):
+            bulk = len(pattern) - 64
+        for position, symbol in enumerate(pattern):
             if sigma:
                 code = symbol
             else:
@@ -216,6 +265,9 @@ class AhoCorasick:
                 child = root[code]
             else:
                 child = head[node]
+                if child and label[child] == code:
+                    node = child
+                    continue
                 if child and sibling[child]:
                     branch = branches.get(node)
                 if branch is not None:
@@ -257,6 +309,9 @@ class AhoCorasick:
                 if self._next is not None:
                     self._next[node][symbol] = child
                     self._next.append({})
+                if position < bulk:
+                    node = self._extend(pattern, position + 1, child)
+                    break
             node = child
         pattern_id = self.patterns
         self.patterns += 1
@@ -266,13 +321,34 @@ class AhoCorasick:
         return pattern_id
 
     def build(self):
-        """Build failure links in expected O(S + A + 1), S = pattern lengths.
+        """Build suffix links and breadth-first order for all registered patterns.
+        Returns None. Rebuilding after additions is supported.
 
-        Rebuilds after additions are supported. The BFS list doubles as the
-        queue; matching caches are managed by PatternMatchingMulti.
+        Constraints:
+            Node ids must fit in signed 32-bit integers.
+
+        Time:
+            Expected O(S + 1), where S is the total length of all patterns.
+
+        Space:
+            O(V) additional space for V nodes.
         """
         link = self._link
-        order = [0]
+        if self.patterns == 1:
+            label = self._label
+            failure = 0
+            for node in range(2, len(label)):
+                code = label[node]
+                while failure and label[failure + 1] != code:
+                    failure = link[failure]
+                if label[failure + 1] == code:
+                    failure += 1
+                link[node] = failure
+            self._order = list(range(len(link)))
+            self.built = True
+            return
+        order = [0] * len(link)
+        end = 1
         head = self._head
         sibling = self._sibling
         label = self._label
@@ -281,8 +357,21 @@ class AhoCorasick:
         child = head[0]
         while child:
             link[child] = 0
-            order.append(child)
+            order[end] = child
+            end += 1
             child = sibling[child]
+        width = len(root)
+        shallow = 1 < width <= 32 and len(link) >= 2048 and self.patterns * 64 <= len(link)
+        if shallow:
+            parent = self._parent
+            table = list(root) * width
+            for i in range(1, end):
+                node = order[i]
+                start = label[node] * width
+                child = head[node]
+                while child:
+                    table[start + label[child]] = child
+                    child = sibling[child]
         index = 1
         while index < len(order):
             node = order[index]
@@ -291,6 +380,9 @@ class AhoCorasick:
                 code = label[child]
                 failure = link[node]
                 while failure:
+                    if shallow and not parent[failure]:
+                        destination = table[label[failure] * width + code]
+                        break
                     destination = head[failure]
                     if destination and label[destination] != code:
                         if sibling[destination]:
@@ -311,7 +403,8 @@ class AhoCorasick:
                 else:
                     destination = root[code]
                 link[child] = destination
-                order.append(child)
+                order[end] = child
+                end += 1
                 child = sibling[child]
             index += 1
         self._order = order
