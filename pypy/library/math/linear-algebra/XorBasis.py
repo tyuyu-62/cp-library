@@ -27,11 +27,14 @@ class XorBasis:
     def add(self, value: int) -> bool:
         """Insert value and return whether the span grew.
 
-        Time:
-            O(B).
+        Constraints: value is a nonnegative integer.
+        Time: O(B), where B is the maximum bit length.
+        Space: O(B) total basis storage.
         """
         basis = self.basis
         bit = value.bit_length() - 1
+        if self.rank == len(basis) and bit < self.rank:
+            return False
         while bit >= 0:
             if bit < len(basis):
                 other = basis[bit]
@@ -65,10 +68,13 @@ class XorBasis:
     def contains(self, value: int) -> bool:
         """Return whether value belongs to the span.
 
-        Time:
-            O(B).
+        Constraints: value is a nonnegative integer.
+        Time: O(B), where B is the maximum bit length.
+        Space: O(1) auxiliary integers.
         """
         basis = self.basis
+        if self.rank == len(basis):
+            return value.bit_length() <= self.rank
         bit = value.bit_length() - 1
         while bit >= 0:
             if bit >= len(basis) or not basis[bit]:
@@ -78,12 +84,15 @@ class XorBasis:
         return True
 
     def max_xor(self, value: int=0) -> int:
-        """Return the maximum value XOR value in the span.
+        """Return the maximum of value XOR x over all x in the span.
 
-        Time:
-            O(B).
+        Constraints: value is a nonnegative integer.
+        Time: O(B), where B is the maximum bit length.
+        Space: O(1) auxiliary integers.
         """
         basis = self.basis
+        if self.rank == len(basis):
+            return value | ((1 << self.rank) - 1)
         bit = len(basis) - 1
         while bit >= 0:
             other = basis[bit]
@@ -93,12 +102,15 @@ class XorBasis:
         return value
 
     def min_xor(self, value: int=0) -> int:
-        """Return the minimum value XOR value in the span.
+        """Return the minimum of value XOR x over all x in the span.
 
-        Time:
-            O(B).
+        Constraints: value is a nonnegative integer.
+        Time: O(B), where B is the maximum bit length.
+        Space: O(1) auxiliary integers.
         """
         basis = self.basis
+        if self.rank == len(basis):
+            return (value >> self.rank) << self.rank
         bit = len(basis) - 1
         while bit >= 0:
             other = basis[bit]
@@ -108,14 +120,14 @@ class XorBasis:
         return value
 
     def kth_xor(self, k: int) -> int:
-        """Return the k-th smallest distinct value in the span, 0-indexed.
+        """Return the k-th smallest distinct value in the span, indexed from zero.
 
-        Constraints:
-            0 <= k < 2 ** rank.
-
-        Time:
-            O(B).
+        Constraints: 0 <= k < 2 ** rank.
+        Time: O(B), where B is the maximum bit length.
+        Space: O(1) auxiliary integers.
         """
+        if self.rank == len(self.basis):
+            return k
         result = 0
         index = 0
         for value in self.basis:

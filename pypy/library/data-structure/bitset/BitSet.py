@@ -23,12 +23,27 @@ class BitSetTree:
         n = len(S)
         bottom = array("I", (0,)) * ((n + 31) >> 5)
         size = 0
-        i = 0
-        while i < n:
-            if S[i] == "1":
-                bottom[i >> 5] |= 1 << (i & 31)
-                size += 1
-            i += 1
+        end = n & -32
+        for i in range(0, end, 32):
+            word = 0
+            for j in range(i + 31, i, -8):
+                word = (
+                    (word << 8)
+                    | ((ord(S[j]) & 1) << 7)
+                    | ((ord(S[j - 1]) & 1) << 6)
+                    | ((ord(S[j - 2]) & 1) << 5)
+                    | ((ord(S[j - 3]) & 1) << 4)
+                    | ((ord(S[j - 4]) & 1) << 3)
+                    | ((ord(S[j - 5]) & 1) << 2)
+                    | ((ord(S[j - 6]) & 1) << 1)
+                    | (ord(S[j - 7]) & 1)
+                )
+            size += word.bit_count()
+            bottom[i >> 5] = word
+        if end < n:
+            word = int(S[end:][::-1], 2)
+            size += word.bit_count()
+            bottom[end >> 5] = word
 
         levels = [bottom]
         current = bottom
