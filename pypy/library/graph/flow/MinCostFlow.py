@@ -636,6 +636,9 @@ class MinCostFlow:
                     return [circulation_cost]
                 return [(0, circulation_cost)]
             return 0, circulation_cost
+        use_blocks = not use_tuple_heap and len(to) * 8 >= N * N and N >= 32
+        if use_blocks:
+            block_count = (N + 31) >> 5
         distance = [0] * N
         stamp = [0] * N
         previous_edge = [0] * N
@@ -658,30 +661,58 @@ class MinCostFlow:
             generation += 1
             stamp[source] = generation
             distance[source] = 0
-            if use_tuple_heap:
+            if use_blocks:
+                unseen = ((N << cost_bits) + potential[source] - min(potential)) << shift
+                pending = [unseen] * (block_count << 5)
+                minima = [unseen] * block_count
+                reached_count = 0
+                v = source
+                while True:
+                    reached[reached_count] = v
+                    reached_count += 1
+                    if v == sink:
+                        break
+                    value = distance[v] + potential[v]
+                    for edge in graph[v]:
+                        if capacity[edge]:
+                            u = to[edge]
+                            candidate = value + cost[edge] - potential[u]
+                            if stamp[u] != generation or candidate < distance[u]:
+                                stamp[u] = generation
+                                distance[u] = candidate
+                                previous_edge[u] = edge
+                                key = (candidate << shift) | u
+                                pending[u] = key
+                                group = u >> 5
+                                if key < minima[group]:
+                                    minima[group] = key
+                    key = min(minima)
+                    if key == unseen:
+                        break
+                    v = key & mask
+                    pending[v] = unseen
+                    start = v & -32
+                    best = unseen
+                    for i in range(start, start + 32):
+                        if pending[i] < best:
+                            best = pending[i]
+                    minima[v >> 5] = best
+            elif use_tuple_heap:
                 heap = [(0, source)]
                 reached_count = 0
                 while heap:
                     current, v = pop(heap)
-                    if (
-                        stamp[v] != generation
-                        or current != distance[v]
-                    ):
+                    if current != distance[v]:
                         continue
                     reached[reached_count] = v
                     reached_count += 1
                     if v == sink:
                         break
-                    potential_v = potential[v]
+                    value = current + potential[v]
                     for edge in graph[v]:
                         if capacity[edge]:
                             u = to[edge]
-                            next_distance = (
-                                current
-                                + cost[edge]
-                                + potential_v
-                                - potential[u]
-                            )
+                            next_distance = value + cost[edge] - potential[u]
                             if (
                                 stamp[u] != generation
                                 or next_distance < distance[u]
@@ -697,25 +728,17 @@ class MinCostFlow:
                     code = pop(heap)
                     current = code >> shift
                     v = code & mask
-                    if (
-                        stamp[v] != generation
-                        or current != distance[v]
-                    ):
+                    if current != distance[v]:
                         continue
                     reached[reached_count] = v
                     reached_count += 1
                     if v == sink:
                         break
-                    potential_v = potential[v]
+                    value = current + potential[v]
                     for edge in graph[v]:
                         if capacity[edge]:
                             u = to[edge]
-                            next_distance = (
-                                current
-                                + cost[edge]
-                                + potential_v
-                                - potential[u]
-                            )
+                            next_distance = value + cost[edge] - potential[u]
                             if (
                                 stamp[u] != generation
                                 or next_distance < distance[u]
