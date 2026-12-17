@@ -329,8 +329,85 @@ class ProjectSelectionProblem:
             for v in vertices:
                 self._add_hard_arc(auxiliary, v)
 
+    def _components(self):
+        src = self._hard_from
+        dst = self._hard_to
+        if len(src) < 2:
+            return None
+        up = down = False
+        for i, u in enumerate(src):
+            v = dst[i]
+            if u < v:
+                up = True
+            elif u > v:
+                down = True
+            if up and down:
+                break
+        else:
+            return None
+        n = self._variables
+        head = [-1] * n
+        link = [0] * len(src)
+        for i, u in enumerate(src):
+            link[i] = head[u]
+            head[u] = i
+        order = [-1] * n
+        low = [0] * n
+        ids = [-1] * n
+        active = []
+        path = []
+        now = count = 0
+        for root in range(n):
+            if order[root] != -1:
+                continue
+            order[root] = low[root] = now
+            now += 1
+            active.append(root)
+            path.append(root)
+            while path:
+                u = path[-1]
+                edge = head[u]
+                if edge != -1:
+                    head[u] = link[edge]
+                    v = dst[edge]
+                    if order[v] == -1:
+                        order[v] = low[v] = now
+                        now += 1
+                        active.append(v)
+                        path.append(v)
+                    elif order[v] < low[u]:
+                        low[u] = order[v]
+                    continue
+                path.pop()
+                if low[u] == order[u]:
+                    while True:
+                        v = active.pop()
+                        ids[v] = count
+                        order[v] = n
+                        if v == u:
+                            break
+                    count += 1
+                elif low[u] < low[path[-1]]:
+                    low[path[-1]] = low[u]
+        if count == n:
+            return None
+        return count, ids
+
     def _solve(self, with_assignment: bool):
         variables = self._variables
+        components = self._components()
+        score_false = self._score_false
+        score_true = self._score_true
+        base_score = self._constant
+        soft_total = 0
+        if components is not None:
+            variables, ids = components
+            weights = [0] * variables
+            for i, v in enumerate(ids):
+                delta = score_true[i] - score_false[i]
+                base_score += score_false[i]
+                soft_total += abs(delta)
+                weights[v] += delta
         source = variables
         sink = source + 1
         total_vertices = variables + 2
@@ -338,77 +415,68 @@ class ProjectSelectionProblem:
         to = []
         capacity = []
 
-        def add_edge(from_: int, destination: int, cap: int) -> None:
+        def add_edge(u, v, cap):
+            if u == v:
+                return
             edge = len(to)
-            to.append(destination)
+            to.append(v)
             capacity.append(cap)
-            to.append(from_)
+            to.append(u)
             capacity.append(0)
-            if from_ != destination:
-                graph[from_].append(edge)
-                graph[destination].append(edge ^ 1)
+            graph[u].append(edge)
+            graph[v].append(edge + 1)
 
-        base_score = self._constant
-        soft_total = 0
-        score_false = self._score_false
-        score_true = self._score_true
-        v = 0
-        while v < variables:
-            false_value = score_false[v]
-            true_value = score_true[v]
-            if false_value < true_value:
-                cap = true_value - false_value
-                base_score += true_value
-                soft_total += cap
-                add_edge(source, v, cap)
-            elif true_value < false_value:
-                cap = false_value - true_value
-                base_score += false_value
-                soft_total += cap
-                add_edge(v, sink, cap)
+        for v in range(variables):
+            if components is None:
+                delta = score_true[v] - score_false[v]
+                base_score += score_false[v]
+                soft_total += abs(delta)
             else:
-                base_score += false_value
-            v += 1
+                delta = weights[v]
+            if delta > 0:
+                base_score += delta
+                add_edge(source, v, delta)
+            elif delta < 0:
+                add_edge(v, sink, -delta)
 
         soft_from = self._soft_from
         soft_to = self._soft_to
-        soft_capacity = self._soft_capacity
-        edge_id = 0
-        while edge_id < len(soft_from):
-            cap = soft_capacity[edge_id]
+        for i, cap in enumerate(self._soft_capacity):
             soft_total += cap
-            add_edge(soft_from[edge_id], soft_to[edge_id], cap)
-            edge_id += 1
+            u = soft_from[i]
+            v = soft_to[i]
+            if components is not None:
+                u, v = ids[u], ids[v]
+            add_edge(u, v, cap)
 
         hard_capacity = soft_total + 1
         if hard_capacity > INF:
             raise OverflowError("total finite capacity must be less than INF")
 
-        hard_from = self._hard_from
         hard_to = self._hard_to
-        edge_id = 0
-        while edge_id < len(hard_from):
-            add_edge(
-                hard_from[edge_id],
-                hard_to[edge_id],
-                hard_capacity,
-            )
-            edge_id += 1
+        if components is not None:
+            seen = set()
+        for i, u in enumerate(self._hard_from):
+            v = hard_to[i]
+            if components is not None:
+                u, v = ids[u], ids[v]
+                if u == v:
+                    continue
+                key = u * variables + v
+                if key in seen:
+                    continue
+                seen.add(key)
+            add_edge(u, v, hard_capacity)
 
-        force_vertex = self._force_vertex
-        force_value = self._force_value
-        constraint = 0
-        while constraint < len(force_vertex):
-            v = force_vertex[constraint]
-            if force_value[constraint]:
+        for i, v in enumerate(self._force_vertex):
+            if components is not None:
+                v = ids[v]
+            if self._force_value[i]:
                 add_edge(source, v, hard_capacity)
             else:
                 add_edge(v, sink, hard_capacity)
-            constraint += 1
 
-        def flow(source, sink, flow_limit):
-            if flow_limit <= 0:
-                return 0
+        def flow():
             N = total_vertices
             source_capacity = 0
             for edge in graph[source]:
@@ -416,14 +484,15 @@ class ProjectSelectionProblem:
             sink_capacity = 0
             for edge in graph[sink]:
                 sink_capacity += capacity[edge ^ 1]
-            flow_limit = min(flow_limit, source_capacity, sink_capacity)
+            flow_limit = min(hard_capacity, source_capacity, sink_capacity)
             if flow_limit == 0:
                 return 0
             excess = [0] * N
             excess[source] = flow_limit
             height = [0] * N
             current = [0] * N
-            buckets = [[] for _ in range(2 * N + 2)]
+            buckets = [-1] * (2 * N + 2)
+            link = [-1] * N
             queue = [0] * N
             work = 0
             threshold = len(to) + N
@@ -433,8 +502,8 @@ class ProjectSelectionProblem:
                 for v in range(N):
                     height[v] = 2 * N + 1
                     current[v] = 0
-                for bucket in buckets:
-                    bucket.clear()
+                for i in range(len(buckets)):
+                    buckets[i] = -1
                 height[sink] = 0
                 queue[0] = sink
                 left = 0
@@ -468,7 +537,8 @@ class ProjectSelectionProblem:
                 for v in range(N):
                     if excess[v] and v != sink:
                         h = height[v]
-                        buckets[h].append(v)
+                        link[v] = buckets[h]
+                        buckets[h] = v
                         if h > highest:
                             highest = h
                 return highest
@@ -477,10 +547,11 @@ class ProjectSelectionProblem:
             if height[source] > N:
                 return 0
             while highest:
-                if not buckets[highest]:
+                if buckets[highest] == -1:
                     highest -= 1
                     continue
-                v = buckets[highest].pop()
+                v = buckets[highest]
+                buckets[highest] = link[v]
                 h = height[v]
                 value = excess[v]
                 edges = graph[v]
@@ -509,7 +580,8 @@ class ProjectSelectionProblem:
                         capacity[edge ^ 1] += pushed
                         value -= pushed
                         if excess[u] == 0 and u != sink:
-                            buckets[height[u]].append(u)
+                            link[u] = buckets[height[u]]
+                            buckets[height[u]] = u
                             if height[u] > highest:
                                 highest = height[u]
                         excess[u] += pushed
@@ -523,7 +595,7 @@ class ProjectSelectionProblem:
                     work = 0
             return excess[sink]
 
-        total_flow = flow(source, sink, hard_capacity)
+        total_flow = flow()
 
         if total_flow == hard_capacity:
             return None
@@ -545,6 +617,8 @@ class ProjectSelectionProblem:
                     reachable[u] = True
                     stack[size] = u
                     size += 1
+        if components is not None:
+            return answer, [reachable[ids[i]] for i in range(self._N)]
         return answer, reachable[:self._N]
 
     def solve(self):
