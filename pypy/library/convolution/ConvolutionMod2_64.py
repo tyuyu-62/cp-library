@@ -3,339 +3,225 @@ _MASK = (1 << 64) - 1
 _HALF = 1 << 63
 
 
+_P1 = 998244353
+_P2 = 1004535809
+_P3 = 754974721
+_P4 = 985661441
+_P5 = 935329793
+_P12 = _P1 * _P2
+_P34 = _P3 * _P4
+_P1234 = _P12 * _P34
+
+
 def _make_ntt_info(mod: int, primitive_root: int):
-    rank = ((mod - 1) & (1 - mod)).bit_length() - 1
+    rank = (mod - 1 & 1 - mod).bit_length() - 1
     roots = [1] * (rank + 1)
     inverse_roots = [1] * (rank + 1)
-    roots[rank] = pow(
-        primitive_root, (mod - 1) >> rank, mod
-    )
+    roots[rank] = pow(primitive_root, mod - 1 >> rank, mod)
     inverse_roots[rank] = pow(roots[rank], mod - 2, mod)
     for i in range(rank - 1, -1, -1):
         roots[i] = roots[i + 1] * roots[i + 1] % mod
-        inverse_roots[i] = (
-            inverse_roots[i + 1] * inverse_roots[i + 1] % mod
-        )
-
+        inverse_roots[i] = inverse_roots[i + 1] * inverse_roots[i + 1] % mod
     rate2 = [0] * (rank + 1)
-    inverse_rate2 = [0] * (rank + 1)
     product = 1
-    inverse_product = 1
-    for i in range(rank - 1):
-        rate2[i + 1] = roots[i + 2] * product % mod
-        inverse_rate2[i + 1] = (
-            inverse_roots[i + 2] * inverse_product % mod
-        )
+    rate2[1] = mod - 1
+    for i in range(rank - 2):
+        rate2[i + 2] = -roots[i + 2] * product % mod
         product = product * inverse_roots[i + 2] % mod
-        inverse_product = inverse_product * roots[i + 2] % mod
-
     rate3 = [0] * (rank + 1)
     inverse_rate3 = [0] * (rank + 1)
     product = 1
     inverse_product = 1
     for i in range(rank - 2):
         rate3[i + 1] = roots[i + 3] * product % mod
-        inverse_rate3[i + 1] = (
-            inverse_roots[i + 3] * inverse_product % mod
-        )
+        inverse_rate3[i + 1] = inverse_roots[i + 3] * inverse_product % mod
         product = product * inverse_roots[i + 3] % mod
         inverse_product = inverse_product * roots[i + 3] % mod
     return (
         roots[2],
         inverse_roots[2],
         tuple(rate2),
-        tuple(inverse_rate2),
         tuple(rate3),
         tuple(inverse_rate3),
     )
-_NTT_998 = (
-    911660635,
-    86583718,
-    (
-        0, 911660635, 509520358, 369330050, 332049552, 983190778, 123842337, 238493703, 975955924,
-        603855026, 856644456, 131300601, 842657263, 730768835, 942482514, 806263778, 151565301, 510815449,
-        503497456, 743006876, 741047443, 56250497, 867605899, 0,
-    ),
-    (
-        0, 86583718, 372528824, 373294451, 645684063, 112220581, 692852209, 155456985, 797128860, 90816748,
-        860285882, 927414960, 354738543, 109331171, 293255632, 535113200, 308540755, 121186627, 608385704,
-        438932459, 359477183, 824071951, 103369235, 0,
-    ),
-    (
-        0, 372528824, 337190230, 454590761, 816400692, 578227951, 180142363, 83780245, 6597683, 70046822,
-        623238099, 183021267, 402682409, 631680428, 344509872, 689220186, 365017329, 774342554, 729444058,
-        102986190, 128751033, 395565204, 0, 0,
-    ),
-    (
-        0, 509520358, 929031873, 170256584, 839780419, 282974284, 395914482, 444904435, 72135471, 638914820,
-        66769500, 771127074, 985925487, 262319669, 262341272, 625870173, 768022760, 859816005, 914661783,
-        430819711, 272774365, 530924681, 0, 0,
-    ),
-)
+
+
 _NTT_INFO = {
-    998244353: _NTT_998,
-    754974721: _make_ntt_info(754974721, 11),
-    469762049: _make_ntt_info(469762049, 3),
-    167772161: _make_ntt_info(167772161, 3),
-    1224736769: _make_ntt_info(1224736769, 3),
-    1004535809: _make_ntt_info(1004535809, 3),
+    _P1: _make_ntt_info(_P1, 3),
+    _P2: _make_ntt_info(_P2, 3),
+    _P3: _make_ntt_info(_P3, 11),
+    _P4: _make_ntt_info(_P4, 3),
+    _P5: _make_ntt_info(_P5, 3),
 }
 _PRIMES = tuple(_NTT_INFO)
 
-def _ntt(a: list[int], mod: int, invert: bool) -> None:
+
+def _specialize_mod(mod):
+    if mod == _P1:
+        return _P1
+    if mod == _P2:
+        return _P2
+    if mod == _P3:
+        return _P3
+    if mod == _P4:
+        return _P4
+    return _P5
+
+
+def _ntt(a: list[int], mod: int) -> None:
     n = len(a)
     h = (n - 1).bit_length()
-    (
-        imag,
-        inverse_imag,
-        rate2,
-        inverse_rate2,
-        rate3,
-        inverse_rate3,
-    ) = _NTT_INFO[mod]
-    if not invert:
-        length = 0
-        while length < h:
-            if h - length == 1:
-                half = 1 << (h - length - 1)
-                rotation = 1
-                for block in range(1 << length):
-                    offset = block << (h - length)
-                    for i in range(half):
-                        left = a[offset + i]
-                        right = a[offset + half + i] * rotation
-                        a[offset + i] = (left + right) % mod
-                        a[offset + half + i] = (left - right) % mod
-                    rotation = (
-                        rotation
-                        * rate2[(~block & -~block).bit_length()]
-                        % mod
-                    )
-                length += 1
-            else:
-                quarter = 1 << (h - length - 2)
-                rotation = 1
-                for block in range(1 << length):
-                    rotation2 = rotation * rotation % mod
-                    rotation3 = rotation2 * rotation % mod
-                    offset = block << (h - length)
-                    for i in range(quarter):
-                        a0 = a[offset + i]
-                        a1 = a[offset + quarter + i] * rotation
-                        a2 = a[offset + quarter * 2 + i] * rotation2
-                        a3 = a[offset + quarter * 3 + i] * rotation3
-                        imaginary = (a1 - a3) % mod * imag
-                        a[offset + i] = (a0 + a2 + a1 + a3) % mod
-                        a[offset + quarter + i] = (
-                            a0 + a2 - a1 - a3
-                        ) % mod
-                        a[offset + quarter * 2 + i] = (
-                            a0 - a2 + imaginary
-                        ) % mod
-                        a[offset + quarter * 3 + i] = (
-                            a0 - a2 - imaginary
-                        ) % mod
-                    rotation = (
-                        rotation
-                        * rate3[(~block & -~block).bit_length()]
-                        % mod
-                    )
-                length += 2
-        return
+    imag, _, _, rate3, _ = _NTT_INFO[mod]
+    length = h & 1
+    if length:
+        half = n >> 1
+        for i in range(half):
+            mod = _specialize_mod(mod)
+            left = a[i]
+            right = a[i + half]
+            a[i] = (left + right) % mod
+            a[i + half] = (left - right) % mod
+    while length < h - 2:
+        quarter = 1 << h - length - 2
+        rotation = 1
+        for block in range(1 << length):
+            rotation2 = rotation * rotation % mod
+            rotation3 = rotation2 * rotation % mod
+            offset = block << h - length
+            for i in range(quarter):
+                mod = _specialize_mod(mod)
+                a0 = a[offset + i]
+                a1 = a[offset + quarter + i] * rotation
+                a2 = a[offset + quarter * 2 + i] * rotation2
+                a3 = a[offset + quarter * 3 + i] * rotation3
+                imaginary = (a1 - a3) % mod * imag
+                a[offset + i] = (a0 + a2 + a1 + a3) % mod
+                a[offset + quarter + i] = (a0 + a2 - a1 - a3) % mod
+                a[offset + quarter * 2 + i] = (a0 - a2 + imaginary) % mod
+                a[offset + quarter * 3 + i] = (a0 - a2 - imaginary) % mod
+            rotation = rotation * rate3[(~block & -~block).bit_length()] % mod
+        length += 2
 
-    length = h
-    while length:
-        if length == 1:
-            half = 1 << (h - length)
-            rotation = 1
-            for block in range(1 << (length - 1)):
-                offset = block << (h - length + 1)
-                for i in range(half):
-                    left = a[offset + i]
-                    right = a[offset + half + i]
-                    a[offset + i] = (left + right) % mod
-                    a[offset + half + i] = (
-                        (left - right) * rotation % mod
-                    )
-                rotation = (
-                    rotation
-                    * inverse_rate2[
-                        (~block & -~block).bit_length()
-                    ]
-                    % mod
-                )
-            length -= 1
-        else:
-            quarter = 1 << (h - length)
-            rotation = 1
-            for block in range(1 << (length - 2)):
-                rotation2 = rotation * rotation % mod
-                rotation3 = rotation2 * rotation % mod
-                offset = block << (h - length + 2)
-                for i in range(quarter):
-                    a0 = a[offset + i]
-                    a1 = a[offset + quarter + i]
-                    a2 = a[offset + quarter * 2 + i]
-                    a3 = a[offset + quarter * 3 + i]
-                    imaginary = (a2 - a3) * inverse_imag % mod
-                    a[offset + i] = (a0 + a1 + a2 + a3) % mod
-                    a[offset + quarter + i] = (
-                        (a0 - a1 + imaginary) * rotation % mod
-                    )
-                    a[offset + quarter * 2 + i] = (
-                        (a0 + a1 - a2 - a3) * rotation2 % mod
-                    )
-                    a[offset + quarter * 3 + i] = (
-                        (a0 - a1 - imaginary) * rotation3 % mod
-                    )
-                rotation = (
-                    rotation
-                    * inverse_rate3[
-                        (~block & -~block).bit_length()
-                    ]
-                    % mod
-                )
-            length -= 2
 
-def _ntt998(a: list[int], invert: bool, half_input: bool = False) -> None:
+def _ntt_inv(a, mod):
     n = len(a)
     h = (n - 1).bit_length()
-    (
-        imag,
-        inverse_imag,
-        rate2,
-        inverse_rate2,
-        rate3,
-        inverse_rate3,
-    ) = _NTT_998
-    if not invert:
-        length = 0
-        if half_input and n > 1:
-            a[n//2:] = a[:n//2]
-            length = 1
-        while length < h:
-            if h - length == 1:
-                half = 1 << (h - length - 1)
-                rotation = 1
-                for block in range(1 << length):
-                    offset = block << (h - length)
-                    for i in range(half):
-                        left = a[offset + i]
-                        right = a[offset + half + i] * rotation
-                        a[offset + i] = (left + right) % 998244353
-                        a[offset + half + i] = (left - right) % 998244353
-                    rotation = (
-                        rotation
-                        * rate2[(~block & -~block).bit_length()]
-                        % 998244353
-                    )
-                length += 1
-            else:
-                quarter = 1 << (h - length - 2)
-                rotation = 1
-                for block in range(1 << length):
-                    rotation2 = rotation * rotation % 998244353
-                    rotation3 = rotation2 * rotation % 998244353
-                    offset = block << (h - length)
-                    for i in range(quarter):
-                        a0 = a[offset + i]
-                        a1 = a[offset + quarter + i] * rotation
-                        a2 = a[offset + quarter * 2 + i] * rotation2
-                        a3 = a[offset + quarter * 3 + i] * rotation3
-                        imaginary = (a1 - a3) % 998244353 * imag
-                        a[offset + i] = (a0 + a2 + a1 + a3) % 998244353
-                        a[offset + quarter + i] = (
-                            a0 + a2 - a1 - a3
-                        ) % 998244353
-                        a[offset + quarter * 2 + i] = (
-                            a0 - a2 + imaginary
-                        ) % 998244353
-                        a[offset + quarter * 3 + i] = (
-                            a0 - a2 - imaginary
-                        ) % 998244353
-                    rotation = (
-                        rotation
-                        * rate3[(~block & -~block).bit_length()]
-                        % 998244353
-                    )
-                length += 2
-        return
-
-    length = h
-    while length:
-        if length == 1:
-            half = 1 << (h - length)
-            rotation = 1
-            for block in range(1 << (length - 1)):
-                offset = block << (h - length + 1)
-                for i in range(half):
-                    left = a[offset + i]
-                    right = a[offset + half + i]
-                    a[offset + i] = (left + right) % 998244353
-                    a[offset + half + i] = (
-                        (left - right) * rotation % 998244353
-                    )
-                rotation = (
-                    rotation
-                    * inverse_rate2[
-                        (~block & -~block).bit_length()
-                    ]
-                    % 998244353
+    _, inverse_imag, _, _, inverse_rate3 = _NTT_INFO[mod]
+    length = h - 2
+    while length > 1:
+        quarter = 1 << h - length
+        rotation = 1
+        for block in range(1 << length - 2):
+            rotation2 = rotation * rotation % mod
+            rotation3 = rotation2 * rotation % mod
+            offset = block << h - length + 2
+            for i in range(quarter):
+                mod = _specialize_mod(mod)
+                a0 = a[offset + i]
+                a1 = a[offset + quarter + i]
+                a2 = a[offset + quarter * 2 + i]
+                a3 = a[offset + quarter * 3 + i]
+                imaginary = (a2 - a3) * inverse_imag % mod
+                a[offset + i] = (a0 + a1 + a2 + a3) % mod
+                a[offset + quarter + i] = (a0 - a1 + imaginary) * rotation % mod
+                a[offset + quarter * 2 + i] = (a0 + a1 - a2 - a3) * rotation2 % mod
+                a[offset + quarter * 3 + i] = (
+                    (a0 - a1 - imaginary) * rotation3 % mod
                 )
-            length -= 1
+            rotation = (
+                rotation * inverse_rate3[(~block & -~block).bit_length()] % mod
+            )
+        length -= 2
+    if length:
+        half = n >> 1
+        for i in range(half):
+            mod = _specialize_mod(mod)
+            left = a[i]
+            right = a[i + half]
+            a[i] = (left + right) % mod
+            a[i + half] = (left - right) % mod
+
+
+def _multiply_blocks(x, y, mod):
+    rate = _NTT_INFO[mod][2]
+    root = 1
+    for block, i in enumerate(range(0, len(x), 4)):
+        mod = _specialize_mod(mod)
+        a0 = x[i]
+        a1 = x[i + 1]
+        a2 = x[i + 2]
+        a3 = x[i + 3]
+        b0 = y[i]
+        b1 = y[i + 1]
+        b2 = y[i + 2]
+        b3 = y[i + 3]
+        x[i] = (a0 * b0 + root * ((a1 * b3 + a2 * b2 + a3 * b1) % mod)) % mod
+        x[i + 1] = (a0 * b1 + a1 * b0 + root * ((a2 * b3 + a3 * b2) % mod)) % mod
+        x[i + 2] = (a0 * b2 + a1 * b1 + a2 * b0 + root * (a3 * b3 % mod)) % mod
+        x[i + 3] = (a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0) % mod
+        root = root * rate[(~block & -~block).bit_length()] % mod
+
+
+def _convolution_overlap(a, b, size, mod):
+    overlap = len(a) - 1
+    step = size - overlap
+    inverse = mod - (mod - 1) // (size >> 2)
+    x = [v * inverse % mod for v in a]
+    x += [0] * (size - len(a))
+    _ntt(x, mod)
+    result = []
+    length = len(b) + overlap
+    for start in range(0, length, step):
+        if start:
+            y = [v % mod for v in b[start - overlap:start + step]]
         else:
-            quarter = 1 << (h - length)
-            rotation = 1
-            for block in range(1 << (length - 2)):
-                rotation2 = rotation * rotation % 998244353
-                rotation3 = rotation2 * rotation % 998244353
-                offset = block << (h - length + 2)
-                for i in range(quarter):
-                    a0 = a[offset + i]
-                    a1 = a[offset + quarter + i]
-                    a2 = a[offset + quarter * 2 + i]
-                    a3 = a[offset + quarter * 3 + i]
-                    imaginary = (a2 - a3) * inverse_imag % 998244353
-                    a[offset + i] = (a0 + a1 + a2 + a3) % 998244353
-                    a[offset + quarter + i] = (
-                        (a0 - a1 + imaginary) * rotation % 998244353
-                    )
-                    a[offset + quarter * 2 + i] = (
-                        (a0 + a1 - a2 - a3) * rotation2 % 998244353
-                    )
-                    a[offset + quarter * 3 + i] = (
-                        (a0 - a1 - imaginary) * rotation3 % 998244353
-                    )
-                rotation = (
-                    rotation
-                    * inverse_rate3[
-                        (~block & -~block).bit_length()
-                    ]
-                    % 998244353
-                )
-            length -= 2
+            y = [0] * overlap + [v % mod for v in b[:step]]
+        y += [0] * (size - len(y))
+        _ntt(y, mod)
+        _multiply_blocks(y, x, mod)
+        _ntt_inv(y, mod)
+        result.extend(y[overlap:overlap + min(step, length - start)])
+    return result
 
-def _transform(a, prime, inverse=False, half_input=False):
-    if prime == 998244353:
-        _ntt998(a, inverse, half_input)
-    else:
-        _ntt(a, prime, inverse)
 
-def _prime_convolution(a, b, size, length, prime):
-    x = [v % prime for v in a] + [0]*(size-len(a))
-    _transform(x, prime, False, len(a) <= size//2)
+def _prime_convolution(a, b, size, result_size, mod):
+    if len(b) >= max(4096, 16 * len(a)):
+        return _convolution_overlap(a, b, 8 << (len(a) - 1).bit_length(), mod)
+    wrapped = result_size == (size >> 1) + 1
+    if wrapped:
+        size >>= 1
+        result_size -= 1
+    x = [v % mod for v in a]
+    x += [0] * (size - len(a))
+    _ntt(x, mod)
     if a is b:
-        for i in range(size):
-            x[i] = x[i]*x[i] % prime
+        y = x
     else:
-        y = [v % prime for v in b] + [0]*(size-len(b))
-        _transform(y, prime, False, len(b) <= size//2)
-        for i in range(size):
-            x[i] = x[i]*y[i] % prime
-        del y
-    _transform(x, prime, True)
-    inverse = pow(size, prime-2, prime)
-    return [x[i]*inverse % prime for i in range(length)]
+        y = [v % mod for v in b]
+        y += [0] * (size - len(b))
+        _ntt(y, mod)
+    _multiply_blocks(x, y, mod)
+    del y
+    _ntt_inv(x, mod)
+    inverse = mod - (mod - 1) // (size >> 2)
+    del x[result_size:]
+    for i in range(result_size):
+        x[i] = x[i] * inverse % mod
+    if wrapped:
+        top = a[-1] * b[-1] % mod
+        x[0] = (x[0] - top) % mod
+        x.append(top)
+    return x
+
+
+def _join(lo, mid, radix):
+    half = radix // 2
+    result = []
+    for i, value in enumerate(mid):
+        if value > half or value == half and lo[i] > _P12 // 2:
+            value -= radix
+        result.append((lo[i] + _P12 * value) & _MASK)
+    return result
 
 
 def convolution(a: list[int], b: list[int]) -> list[int]:
@@ -344,45 +230,75 @@ def convolution(a: list[int], b: list[int]) -> list[int]:
     either input is empty, return [].
 
     Constraints: Integer lists of lengths N,M; N+M-1<=2^21 when N,M>0.
-    Time: O(N*M) if min(N,M)<=32; otherwise O(K*S log S), K<=6, S=next_power_of_two(N+M-1).
+    Time: O(N*M) for direct multiplication, otherwise O(K*S log S), K<=5, S=next_power_of_two(N+M-1).
     Space: O(S).
     """
     n, m = len(a), len(b)
     if not n or not m:
         return []
     length = n + m - 1
-    if min(n, m) <= 32:
-        x = [v & _MASK for v in a]
-        y = x if a is b else [v & _MASK for v in b]
-        if n > m:
-            x, y = y, x
-        result = [0] * length
-        for i, value in enumerate(x):
-            if value:
-                for j, other in enumerate(y):
-                    result[i + j] += value * other
-        return [v & _MASK for v in result]
+    if n > m:
+        a, b = b, a
+        n, m = m, n
+    if n <= 32 or n * m <= 4096:
+        if n == 1:
+            value = a[0] & _MASK
+            return [(value * (v & _MASK)) & _MASK for v in b]
+        narrow = max(map(abs, a)).bit_length() + (n - 1).bit_length() + max(map(abs, b)).bit_length() <= 63
+        if narrow or m < 2048 or n - a.count(0) <= 4:
+            if not narrow:
+                a = [v & _MASK for v in a]
+                b = [v & _MASK for v in b]
+            result = [0] * length
+            for i, value in enumerate(a):
+                if value:
+                    for j, other in enumerate(b):
+                        result[i + j] += value * other
+            return [v & _MASK for v in result]
     size = 1 << (length - 1).bit_length()
     x = [((v + _HALF) & _MASK) - _HALF for v in a]
     y = x if a is b else [((v + _HALF) & _MASK) - _HALF for v in b]
     bound = min(sum(map(abs, x)) * max(map(abs, y)), sum(map(abs, y)) * max(map(abs, x)))
     if not bound:
         return [0] * length
-    product = 1
-    selected = []
-    for prime in _PRIMES:
-        selected.append(prime)
-        product *= prime
-        if product > 2 * bound:
-            break
-    prime = selected[0]
-    result = _prime_convolution(x, y, size, length, prime)
-    product = prime
-    for prime in selected[1:]:
-        residues = _prime_convolution(x, y, size, length, prime)
-        inverse = pow(product, -1, prime)
-        for i, value in enumerate(residues):
-            result[i] += product * ((value - result[i]) * inverse % prime)
-        product *= prime
-    half = product // 2
-    return [((v - product) if v > half else v) & _MASK for v in result]
+    bound *= 2
+    lo = _prime_convolution(x, y, size, length, _P1)
+    if bound < _P1:
+        return [(v if v <= _P1 // 2 else v - _P1) & _MASK for v in lo]
+    second = _prime_convolution(x, y, size, length, _P2)
+    inv = pow(_P1, -1, _P2)
+    for i in range(length):
+        lo[i] += _P1 * ((second[i] - lo[i]) * inv % _P2)
+    del second
+    if bound < _P12:
+        return [(v if v <= _P12 // 2 else v - _P12) & _MASK for v in lo]
+    mid = _prime_convolution(x, y, size, length, _P3)
+    inv = pow(_P12, -1, _P3)
+    for i in range(length):
+        mid[i] = (mid[i] - lo[i] % _P3) * inv % _P3
+    if bound < _P12 * _P3:
+        return _join(lo, mid, _P3)
+    fourth = _prime_convolution(x, y, size, length, _P4)
+    inv = pow(_P12, -1, _P4)
+    inv3 = pow(_P3, -1, _P4)
+    for i in range(length):
+        digit = (fourth[i] - lo[i] % _P4) * inv % _P4
+        mid[i] += _P3 * ((digit - mid[i]) * inv3 % _P4)
+    del fourth
+    if bound < _P1234:
+        return _join(lo, mid, _P34)
+    high = _prime_convolution(x, y, size, length, _P5)
+    scale = _P12 % _P5
+    inv = pow(_P1234, -1, _P5)
+    step = _P1234 & _MASK
+    result = []
+    for i in range(length):
+        low = lo[i]
+        middle = mid[i]
+        last = ((high[i] - low % _P5 - middle % _P5 * scale) % _P5) * inv % _P5
+        if last > _P5 // 2 or last == _P5 // 2 and (
+            middle > _P34 // 2 or middle == _P34 // 2 and low > _P12 // 2
+        ):
+            last -= _P5
+        result.append((low + _P12 * middle + step * last) & _MASK)
+    return result
