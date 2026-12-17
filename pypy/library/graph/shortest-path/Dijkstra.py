@@ -29,17 +29,22 @@ def dijkstra(graph, start_vertex: int) -> list[int]:
     mask = (1 << shift) - 1
     distance = [INF] * N
     distance[start_vertex] = 0
-    heap = [start_vertex]
+    heap = []
+    v = start_vertex
+    current = 0
     push = heapq.heappush
     pop = heapq.heappop
-    while heap:
-        code = pop(heap)
-        current = code >> shift
-        v = code & mask
-        if current != distance[v]:
-            continue
+    while True:
         i = start[v]
         end = start[v + 1]
+        if not heap and end == i + 1:
+            u = to[i]
+            current += weight[i]
+            if current >= distance[u]:
+                break
+            distance[u] = current
+            v = u
+            continue
         while i < end:
             u = to[i]
             next_distance = current + weight[i]
@@ -47,6 +52,14 @@ def dijkstra(graph, start_vertex: int) -> list[int]:
                 distance[u] = next_distance
                 push(heap, (next_distance << shift) | u)
             i += 1
+        while heap:
+            code = pop(heap)
+            current = code >> shift
+            v = code & mask
+            if current == distance[v]:
+                break
+        else:
+            break
     return distance
 
 
@@ -78,17 +91,24 @@ def dijkstra_path(graph, start_vertex: int) -> tuple:
     parent_edge = [-1] * N
     distance[start_vertex] = 0
     parent[start_vertex] = start_vertex
-    heap = [start_vertex]
+    heap = []
+    v = start_vertex
+    current = 0
     push = heapq.heappush
     pop = heapq.heappop
-    while heap:
-        code = pop(heap)
-        current = code >> shift
-        v = code & mask
-        if current != distance[v]:
-            continue
+    while True:
         i = start[v]
         end = start[v + 1]
+        if not heap and end == i + 1:
+            u = to[i]
+            current += weight[i]
+            if current >= distance[u]:
+                break
+            distance[u] = current
+            parent[u] = v
+            parent_edge[u] = edge_id[i]
+            v = u
+            continue
         while i < end:
             u = to[i]
             next_distance = current + weight[i]
@@ -98,4 +118,12 @@ def dijkstra_path(graph, start_vertex: int) -> tuple:
                 parent_edge[u] = edge_id[i]
                 push(heap, (next_distance << shift) | u)
             i += 1
+        while heap:
+            code = pop(heap)
+            current = code >> shift
+            v = code & mask
+            if current == distance[v]:
+                break
+        else:
+            break
     return distance, parent, parent_edge
