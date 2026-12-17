@@ -15,25 +15,38 @@ def merge_sort(A: list, f):
     """
     A = A[:]
     n = len(A)
-    work = [0] * n
-
-    width = 1
+    if n < 2:
+        return A
+    work = [A[0]] * (n >> 1)
+    for l in range(0, n, 16):
+        for i in range(l + 1, min(n, l + 16)):
+            value = A[i]
+            while i > l and f(A[i - 1], value) > 0:
+                A[i] = A[i - 1]
+                i -= 1
+            A[i] = value
+    width = 16
     while width < n:
-        for l in range(0, n, width * 2):
-            m = min(l + width, n)
-            r = min(l + width * 2, n)
-            if m < r:
-                work[l:r] = A[l:r]
-                i, j, k = l, m, l
-                while i < m and j < r:
-                    if f(work[i], work[j]) <= 0:
-                        A[k] = work[i]
-                        i += 1
-                    else:
-                        A[k] = work[j]
-                        j += 1
-                    k += 1
-                if i < m:
-                    A[k:k + (m - i)] = work[i:m]
-        width *= 2
+        for l in range(0, n - width, width << 1):
+            m = l + width
+            if f(A[m - 1], A[m]) <= 0:
+                continue
+            r = min(m + width, n)
+            count = r - m
+            for j in range(count):
+                work[j] = A[m + j]
+            i, j, k = m - 1, count - 1, r - 1
+            while i >= l and j >= 0:
+                if f(A[i], work[j]) > 0:
+                    A[k] = A[i]
+                    i -= 1
+                else:
+                    A[k] = work[j]
+                    j -= 1
+                k -= 1
+            while j >= 0:
+                A[k] = work[j]
+                j -= 1
+                k -= 1
+        width <<= 1
     return A

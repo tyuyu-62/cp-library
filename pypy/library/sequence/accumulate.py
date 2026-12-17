@@ -16,7 +16,20 @@ def acc(seq:list[int]) -> list[int]:
     if not res:
         return res
     total = res[0]
-    for i in range(1, len(seq)):
+    n = len(seq)
+    i = 1
+    while i + 3 < n:
         total = res[i] + total
         res[i] = total
+        total = res[i + 1] + total
+        res[i + 1] = total
+        total = res[i + 2] + total
+        res[i + 2] = total
+        total = res[i + 3] + total
+        res[i + 3] = total
+        i += 4
+    while i < n:
+        total = res[i] + total
+        res[i] = total
+        i += 1
     return res

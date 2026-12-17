@@ -19,13 +19,27 @@ def euler_phi(n: int) -> int:
         result -= result >> 1
         while n & 1 == 0:
             n >>= 1
-    divisor = 3
+    if n % 3 == 0:
+        result -= result // 3
+        n //= 3
+        while n % 3 == 0:
+            n //= 3
+    if n % 5 == 0:
+        result -= result // 5
+        n //= 5
+        while n % 5 == 0:
+            n //= 5
+    divisor = 7
+    steps = (4, 2, 4, 2, 4, 6, 2, 6)
+    i = 0
     while divisor * divisor <= n:
         if n % divisor == 0:
             result -= result // divisor
+            n //= divisor
             while n % divisor == 0:
                 n //= divisor
-        divisor += 2
+        divisor += steps[i]
+        i = (i + 1) & 7
     if n > 1:
         result -= result // n
     return result
@@ -48,20 +62,25 @@ def euler_phi_table(n: int) -> list[int]:
         return phi
     phi[1] = 1
     primes = []
-    composite = bytearray(n + 1)
-    value = 2
-    while value <= n:
-        if not composite[value]:
-            primes.append(value)
-            phi[value] = value - 1
-        for prime in primes:
-            product = value * prime
-            if product > n:
+    for i in range(3, n // 3 + 1, 2):
+        value = phi[i]
+        if not value:
+            primes.append(i)
+            value = phi[i] = i - 1
+        for p in primes:
+            j = i * p
+            if j > n:
                 break
-            composite[product] = 1
-            if value % prime == 0:
-                phi[product] = phi[value] * prime
+            if i % p == 0:
+                phi[j] = value * p
                 break
-            phi[product] = phi[value] * (prime - 1)
-        value += 1
+            phi[j] = value * (p - 1)
+    for i in range((n // 3 + 1) | 1, n + 1, 2):
+        if not phi[i]:
+            phi[i] = i - 1
+    for i in range(2, n - 1, 4):
+        phi[i] = phi[i >> 1]
+        phi[i + 2] = phi[(i + 2) >> 1] << 1
+    if n & 2:
+        phi[n & -2] = phi[n >> 1]
     return phi
