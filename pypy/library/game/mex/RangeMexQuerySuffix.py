@@ -15,10 +15,8 @@ class RangeMexQuerySuffix:
         self._a = list(a)
         self._n = n = len(self._a)
         self._size = size = 1 << (max(1, n) - 1).bit_length()
-        self._positions = positions = _SuffixMexPositions(self._a)
         self._tree = tree = [-1] * (size << 1)
-        for value in range(n):
-            tree[size + value] = positions._last(value)
+        self._positions = _SuffixMexPositions(self._a, tree)
         for node in range(size - 1, 0, -1):
             tree[node] = min(tree[node << 1], tree[node << 1 | 1])
 
@@ -34,25 +32,27 @@ class RangeMexQuerySuffix:
             return
         positions = self._positions
         roots = positions._roots
+        size = self._size
+        tree = self._tree
         if 0 <= old < self._n:
             roots[old] = positions._erase(roots[old], i + 1)
-            self._refresh(old)
+            if tree[size + old] == i:
+                self._refresh(size + old, positions._last(old))
         if 0 <= x < self._n:
             roots[x] = positions._insert(roots[x], i + 1)
-            self._refresh(x)
+            if tree[size + x] < i:
+                self._refresh(size + x, i)
         self._a[i] = x
 
-    def _refresh(self, value):
+    def _refresh(self, node, last):
         tree = self._tree
-        node = self._size + value
-        last = self._positions._last(value)
-        if tree[node] == last:
-            return
         tree[node] = last
-        node >>= 1
-        while node:
-            tree[node] = min(tree[node << 1], tree[node << 1 | 1])
+        while node > 1:
+            last = min(last, tree[node ^ 1])
             node >>= 1
+            if tree[node] == last:
+                break
+            tree[node] = last
 
     def mex(self, l: int) -> int:
         """Return the smallest nonnegative integer absent from a[l:n].
@@ -62,6 +62,8 @@ class RangeMexQuerySuffix:
         Space: O(1) auxiliary.
         """
         tree = self._tree
+        if tree[self._size] < l:
+            return 0
         if tree[1] >= l:
             return self._n
         node = 1
@@ -75,27 +77,50 @@ class RangeMexQuerySuffix:
 class _SuffixMexPositions:
     __slots__ = ("_roots", "_left", "_right", "_height")
 
-    def __init__(self, a):
+    def __init__(self, a, tree):
         n = len(a)
-        self._roots = [0] * n
+        self._roots = roots = [0] * n
         self._left = [0] * (n + 1)
         self._right = [0] * (n + 1)
         self._height = [0] * (n + 1)
-        groups = [[] for _ in range(n)]
-        for i, value in enumerate(a):
-            if 0 <= value < n:
-                groups[value].append(i + 1)
-        for value, items in enumerate(groups):
-            self._roots[value] = self._build(items, 0, len(items))
+        for x in a:
+            if 0 <= x < n:
+                roots[x] += 1
+        end = 0
+        for value, count in enumerate(roots):
+            end += count
+            roots[value] = end
+        if not end:
+            return
+        items = [0] * end
+        for i in range(n - 1, -1, -1):
+            x = a[i]
+            if 0 <= x < n:
+                roots[x] -= 1
+                items[roots[x]] = i + 1
+        size = len(tree) >> 1
+        for value in range(n - 1, -1, -1):
+            start = roots[value]
+            if start == end:
+                roots[value] = 0
+                continue
+            tree[size + value] = items[end - 1] - 1
+            if start + 1 == end:
+                node = items[start]
+                roots[value] = node
+                self._height[node] = 1
+            else:
+                roots[value] = self._build(items, start, end)
+            end = start
 
     def _build(self, items, left, right):
-        if left == right:
-            return 0
         mid = (left + right) >> 1
         node = items[mid]
-        self._left[node] = self._build(items, left, mid)
-        self._right[node] = self._build(items, mid + 1, right)
-        self._pull(node)
+        if left < mid:
+            self._left[node] = self._build(items, left, mid)
+        if mid + 1 < right:
+            self._right[node] = self._build(items, mid + 1, right)
+        self._height[node] = (right - left).bit_length()
         return node
 
     def _pull(self, node):
@@ -119,50 +144,89 @@ class _SuffixMexPositions:
         return child
 
     def _balance(self, node):
-        self._pull(node)
         left = self._left
         right = self._right
         height = self._height
-        if height[left[node]] - height[right[node]] > 1:
+        lh = height[left[node]]
+        rh = height[right[node]]
+        if lh - rh > 1:
             child = left[node]
             if height[left[child]] < height[right[child]]:
                 left[node] = self._rotate_left(child)
             return self._rotate_right(node)
-        if height[right[node]] - height[left[node]] > 1:
+        if rh - lh > 1:
             child = right[node]
             if height[right[child]] < height[left[child]]:
                 right[node] = self._rotate_right(child)
             return self._rotate_left(node)
+        height[node] = max(lh, rh) + 1
         return node
 
+    def _restore(self, root, path, child):
+        left = self._left
+        right = self._right
+        height = self._height
+        while path:
+            node = path.pop()
+            if node > 0:
+                right[node] = child
+            else:
+                node = -node
+                left[node] = child
+            old = height[node]
+            child = self._balance(node)
+            if height[child] == old and path:
+                if child != node:
+                    parent = path[-1]
+                    if parent > 0:
+                        right[parent] = child
+                    else:
+                        left[-parent] = child
+                return root
+        return child
+
     def _insert(self, root, node):
+        left = self._left
+        right = self._right
+        left[node] = right[node] = 0
+        self._height[node] = 1
         if not root:
-            self._left[node] = self._right[node] = 0
-            self._height[node] = 1
             return node
-        if node < root:
-            self._left[root] = self._insert(self._left[root], node)
-        else:
-            self._right[root] = self._insert(self._right[root], node)
-        return self._balance(root)
+        path = []
+        cur = root
+        while cur:
+            if node < cur:
+                path.append(-cur)
+                cur = left[cur]
+            else:
+                path.append(cur)
+                cur = right[cur]
+        return self._restore(root, path, node)
 
     def _erase(self, root, node):
-        if node < root:
-            self._left[root] = self._erase(self._left[root], node)
-        elif node > root:
-            self._right[root] = self._erase(self._right[root], node)
+        left = self._left
+        right = self._right
+        path = []
+        cur = root
+        while cur != node:
+            if node < cur:
+                path.append(-cur)
+                cur = left[cur]
+            else:
+                path.append(cur)
+                cur = right[cur]
+        if not left[node] or not right[node]:
+            child = left[node] or right[node]
         else:
-            left = self._left[root]
-            right = self._right[root]
-            if not left or not right:
-                return left or right
-            successor = right
-            while self._left[successor]:
-                successor = self._left[successor]
-            self._right[successor] = self._erase(right, successor)
-            self._left[successor] = left
-            root = successor
-        return self._balance(root)
+            successor = right[node]
+            branch = []
+            while left[successor]:
+                branch.append(-successor)
+                successor = left[successor]
+            right[successor] = self._restore(right[node], branch, right[successor])
+            left[successor] = left[node]
+            child = self._balance(successor)
+        return self._restore(root, path, child)
 
     def _last(self, value):
         node = self._roots[value]
