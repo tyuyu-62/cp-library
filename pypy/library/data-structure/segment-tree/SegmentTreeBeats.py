@@ -279,23 +279,28 @@ class SegmentTreeBeats:
         pull = self._pull
         segment_left = self._left
         segment_right = self._right
+        if maximum[1] <= value:
+            return
         stack = [1]
-        order = []
         while stack:
             k = stack.pop()
+            if k < 0:
+                pull(-k)
+                continue
             left = segment_left[k]
             right = segment_right[k]
-            if R <= left or right <= L or maximum[k] <= value:
-                continue
             if L <= left and right <= R and maximum2[k] < value:
                 apply_chmin(k, value)
                 continue
-            order.append(k)
-            push(k, (right - left) >> 1)
-            stack.append(k << 1 | 1)
-            stack.append(k << 1)
-        for k in reversed(order):
-            pull(k)
+            half = (right - left) >> 1
+            push(k, half)
+            middle = left + half
+            child = k << 1
+            stack.append(-k)
+            if R > middle and maximum[child + 1] > value:
+                stack.append(child + 1)
+            if L < middle and maximum[child] > value:
+                stack.append(child)
 
     def range_chmax(self, L: int, R: int, value: int) -> None:
         """Replace each x in values[L:R] with max(x, value).
@@ -318,23 +323,28 @@ class SegmentTreeBeats:
         pull = self._pull
         segment_left = self._left
         segment_right = self._right
+        if minimum[1] >= value:
+            return
         stack = [1]
-        order = []
         while stack:
             k = stack.pop()
+            if k < 0:
+                pull(-k)
+                continue
             left = segment_left[k]
             right = segment_right[k]
-            if R <= left or right <= L or minimum[k] >= value:
-                continue
             if L <= left and right <= R and minimum2[k] > value:
                 apply_chmax(k, value)
                 continue
-            order.append(k)
-            push(k, (right - left) >> 1)
-            stack.append(k << 1 | 1)
-            stack.append(k << 1)
-        for k in reversed(order):
-            pull(k)
+            half = (right - left) >> 1
+            push(k, half)
+            middle = left + half
+            child = k << 1
+            stack.append(-k)
+            if R > middle and minimum[child + 1] < value:
+                stack.append(child + 1)
+            if L < middle and minimum[child] < value:
+                stack.append(child)
 
     def range_add(self, L: int, R: int, value: int) -> None:
         """Add value to each element in values[L:R].
@@ -348,30 +358,43 @@ class SegmentTreeBeats:
         Space:
             O(N) total instance storage.
         """
-        if L >= R:
+        if L >= R or not value:
             return
-        segment_left = self._left
-        segment_right = self._right
-        push = self._push
-        apply_add = self._apply_add
-        pull = self._pull
-        stack = [1]
-        order = []
-        while stack:
-            k = stack.pop()
-            left = segment_left[k]
-            right = segment_right[k]
-            if R <= left or right <= L:
-                continue
-            if L <= left and right <= R:
-                apply_add(k, value, right - left)
-                continue
-            order.append(k)
-            push(k, (right - left) >> 1)
-            stack.append(k << 1 | 1)
-            stack.append(k << 1)
-        for k in reversed(order):
-            pull(k)
+        size = self._size
+        left = L + size
+        right = R + size
+        lo = (left & -left).bit_length()
+        hi = (right & -right).bit_length()
+        h = self._log
+        while h >= lo:
+            self._push(left >> h, 1 << (h - 1))
+            h -= 1
+        h = min(self._log, (left ^ (right - 1)).bit_length() - 1)
+        if lo > h + 1:
+            h = min(lo - 1, self._log)
+        while h >= hi:
+            self._push(right >> h, 1 << (h - 1))
+            h -= 1
+        shared = left >> (left ^ right).bit_length()
+        a = left >> lo
+        b = right >> hi
+        length = 1
+        while left < right:
+            if left & 1:
+                self._apply_add(left, value, length)
+                left += 1
+            if right & 1:
+                right -= 1
+                self._apply_add(right, value, length)
+            left >>= 1
+            right >>= 1
+            length <<= 1
+        while a > shared:
+            self._pull(a)
+            a >>= 1
+        while b:
+            self._pull(b)
+            b >>= 1
 
     def range_sum(self, L: int, R: int) -> int:
         """Return the sum of values[L:R] without pushing lazy values.
@@ -391,11 +414,8 @@ class SegmentTreeBeats:
             return self._sum[1]
         segment_left = self._left
         segment_right = self._right
-        total = self._sum
         maximum = self._max
-        maximum_count = self._max_count
         minimum = self._min
-        minimum_count = self._min_count
         lazy_add = self._add
         result = 0
         stack = [1, 0, -INF, INF]
@@ -404,48 +424,35 @@ class SegmentTreeBeats:
             lower = stack.pop()
             add = stack.pop()
             k = stack.pop()
-            left = segment_left[k]
-            right = segment_right[k]
-            if R <= left or right <= L:
-                continue
-            if L <= left and right <= R:
-                current = total[k]
-                if add:
-                    current += add * (right - left)
-                high = maximum[k] + add
+            while True:
+                left = segment_left[k]
+                right = segment_right[k]
                 low = minimum[k] + add
-                if high > upper:
-                    current += (
-                        upper - high
-                    ) * maximum_count[k]
-                    if low == high:
-                        low = upper
-                if low < lower:
-                    current += (
-                        lower - low
-                    ) * minimum_count[k]
-                result += current
-                continue
-            low = minimum[k] + add
-            if low < lower:
-                low = lower
-            elif low > upper:
-                low = upper
-            high = maximum[k] + add
-            if high < lower:
-                high = lower
-            elif high > upper:
-                high = upper
-            add += lazy_add[k]
-            child = k << 1
-            stack.append(child | 1)
-            stack.append(add)
-            stack.append(low)
-            stack.append(high)
-            stack.append(child)
-            stack.append(add)
-            stack.append(low)
-            stack.append(high)
+                high = maximum[k] + add
+                if high <= lower or low >= upper or low == high:
+                    current = max(lower, min(upper, low))
+                    result += current * (min(R, right) - max(L, left))
+                    break
+                if L <= left and right <= R:
+                    current = self._sum[k] + add * (right - left)
+                    if high > upper:
+                        current += (upper - high) * self._max_count[k]
+                    if low < lower:
+                        current += (lower - low) * self._min_count[k]
+                    result += current
+                    break
+                upper = min(upper, high)
+                lower = max(lower, low)
+                add += lazy_add[k]
+                middle = (left + right) >> 1
+                k <<= 1
+                if L >= middle:
+                    k += 1
+                elif R > middle:
+                    stack.append(k + 1)
+                    stack.append(add)
+                    stack.append(lower)
+                    stack.append(upper)
         return result
 
     def range_max(self, L: int, R: int) -> int:
@@ -468,7 +475,7 @@ class SegmentTreeBeats:
             return self._max[1]
         segment_left = self._left
         segment_right = self._right
-        values = self._max
+        maximum = self._max
         minimum = self._min
         lazy_add = self._add
         result = -INF
@@ -478,39 +485,28 @@ class SegmentTreeBeats:
             lower = stack.pop()
             add = stack.pop()
             k = stack.pop()
-            left = segment_left[k]
-            right = segment_right[k]
-            if R <= left or right <= L:
-                continue
-            if L <= left and right <= R:
-                current = values[k] + add
-                if current > upper:
-                    current = upper
-                elif current < lower:
-                    current = lower
-                if result < current:
-                    result = current
-                continue
-            low = minimum[k] + add
-            if low < lower:
-                low = lower
-            elif low > upper:
-                low = upper
-            high = values[k] + add
-            if high < lower:
-                high = lower
-            elif high > upper:
-                high = upper
-            add += lazy_add[k]
-            child = k << 1
-            stack.append(child | 1)
-            stack.append(add)
-            stack.append(low)
-            stack.append(high)
-            stack.append(child)
-            stack.append(add)
-            stack.append(low)
-            stack.append(high)
+            while True:
+                left = segment_left[k]
+                right = segment_right[k]
+                low = minimum[k] + add
+                high = maximum[k] + add
+                upper = max(lower, min(upper, high))
+                lower = max(lower, min(upper, low))
+                if upper <= result:
+                    break
+                if lower == upper or L <= left and right <= R:
+                    result = upper
+                    break
+                add += lazy_add[k]
+                middle = (left + right) >> 1
+                k <<= 1
+                if L >= middle:
+                    k += 1
+                elif R > middle:
+                    stack.append(k + 1)
+                    stack.append(add)
+                    stack.append(lower)
+                    stack.append(upper)
         return result
 
     def range_min(self, L: int, R: int) -> int:
@@ -533,8 +529,8 @@ class SegmentTreeBeats:
             return self._min[1]
         segment_left = self._left
         segment_right = self._right
-        values = self._min
         maximum = self._max
+        minimum = self._min
         lazy_add = self._add
         result = INF
         stack = [1, 0, -INF, INF]
@@ -543,39 +539,28 @@ class SegmentTreeBeats:
             lower = stack.pop()
             add = stack.pop()
             k = stack.pop()
-            left = segment_left[k]
-            right = segment_right[k]
-            if R <= left or right <= L:
-                continue
-            if L <= left and right <= R:
-                current = values[k] + add
-                if current < lower:
-                    current = lower
-                elif current > upper:
-                    current = upper
-                if result > current:
-                    result = current
-                continue
-            low = values[k] + add
-            if low < lower:
-                low = lower
-            elif low > upper:
-                low = upper
-            high = maximum[k] + add
-            if high < lower:
-                high = lower
-            elif high > upper:
-                high = upper
-            add += lazy_add[k]
-            child = k << 1
-            stack.append(child | 1)
-            stack.append(add)
-            stack.append(low)
-            stack.append(high)
-            stack.append(child)
-            stack.append(add)
-            stack.append(low)
-            stack.append(high)
+            while True:
+                left = segment_left[k]
+                right = segment_right[k]
+                low = minimum[k] + add
+                high = maximum[k] + add
+                upper = max(lower, min(upper, high))
+                lower = max(lower, min(upper, low))
+                if lower >= result:
+                    break
+                if lower == upper or L <= left and right <= R:
+                    result = lower
+                    break
+                add += lazy_add[k]
+                middle = (left + right) >> 1
+                k <<= 1
+                if L >= middle:
+                    k += 1
+                elif R > middle:
+                    stack.append(k + 1)
+                    stack.append(add)
+                    stack.append(lower)
+                    stack.append(upper)
         return result
 
     def all_sum(self) -> int:
@@ -605,11 +590,16 @@ class SegmentTreeBeats:
             O(N) total instance storage.
         """
         k = i + self._size
-        h = self._log
-        while h:
-            self._push(k >> h, 1 << (h - 1))
-            h -= 1
-        return self._sum[k]
+        value = self._sum[k]
+        k >>= 1
+        while k:
+            value += self._add[k]
+            if value < self._min[k]:
+                value = self._min[k]
+            elif value > self._max[k]:
+                value = self._max[k]
+            k >>= 1
+        return value
 
     def __str__(self) -> str:
         """Return all point values as a list-like string.
