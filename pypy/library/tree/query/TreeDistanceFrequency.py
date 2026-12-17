@@ -64,101 +64,99 @@ def _tree_distance_frequency_fast(
     result = [0] * n
     if not n:
         return result
+    if max(map(len, adjacency)) <= 2:
+        for i in range(1, n):
+            result[i] = n - i
+        return result
     removed = bytearray(n)
-    component_parent = [-1] * n
-    subtree_size = [0] * n
-    tasks = [0]
-    component = []
-    depth_stack = []
+    parent = [-1] * n
+    sizes = [1] * n
+    queue = [0] * n
+    end = 1
+    for i in range(n):
+        u = queue[i]
+        for v in adjacency[u]:
+            if v != parent[u]:
+                parent[v] = u
+                queue[end] = v
+                end += 1
+    tasks = [(0, n)]
     while tasks:
-        start = tasks.pop()
-        if removed[start]:
-            continue
-        component.clear()
-        component.append(start)
-        component_parent[start] = -1
-        subtree_size[start] = 1
-        is_path = True
-        for vertex in component:
-            before = len(component)
-            parent = component_parent[vertex]
-            for neighbor in adjacency[vertex]:
-                if not removed[neighbor] and neighbor != parent:
-                    component_parent[neighbor] = vertex
-                    subtree_size[neighbor] = 1
-                    component.append(neighbor)
-            if is_path and len(component) - before + (vertex != start) > 2:
-                is_path = False
-        component_size = len(component)
-        if is_path:
-            for distance in range(1, component_size):
-                result[distance] += component_size - distance
-            continue
-        half = (component_size + 1) >> 1
-        for vertex in reversed(component):
-            size = subtree_size[vertex]
-            if size >= half:
-                centroid = vertex
+        left, right = tasks.pop()
+        half = (right - left + 1) >> 1
+        for i in range(right - 1, left - 1, -1):
+            u = queue[i]
+            if sizes[u] >= half:
+                centroid = u
                 break
-            subtree_size[component_parent[vertex]] += size
-
-        total_frequency = [1]
-        crossing = [0]
-        for neighbor in adjacency[centroid]:
-            if removed[neighbor]:
-                continue
-            frequency = [0, 0]
-            depth_stack.clear()
-            depth_stack.append((neighbor, centroid, 1))
-            while depth_stack:
-                vertex, parent, depth = depth_stack.pop()
-                if len(frequency) <= depth:
-                    frequency.extend([0] * (depth + 1 - len(frequency)))
-                frequency[depth] += 1
-                for child in adjacency[vertex]:
-                    if not removed[child] and child != parent:
-                        depth_stack.append((child, vertex, depth + 1))
-            if len(total_frequency) < len(frequency):
-                total_frequency.extend(
-                    [0] * (len(frequency) - len(total_frequency))
-                )
-            for depth in range(1, len(frequency)):
-                total_frequency[depth] += frequency[depth]
-            inside = _square_convolution(frequency)
-            if len(crossing) < len(inside):
-                crossing.extend([0] * (len(inside) - len(crossing)))
-            for distance in range(len(inside)):
-                crossing[distance] -= inside[distance]
-        all_pairs = _square_convolution(total_frequency)
-        if len(crossing) < len(all_pairs):
-            crossing.extend([0] * (len(all_pairs) - len(crossing)))
-        for distance in range(len(all_pairs)):
-            crossing[distance] += all_pairs[distance]
-        limit = n if n < len(crossing) else len(crossing)
-        for distance in range(1, limit):
-            result[distance] += crossing[distance] >> 1
-
+            sizes[parent[u]] += sizes[u]
         removed[centroid] = 1
-        for neighbor in adjacency[centroid]:
-            if not removed[neighbor]:
-                tasks.append(neighbor)
+        total = [0]
+        inside = [0]
+        end = left
+        for start in adjacency[centroid]:
+            if removed[start]:
+                continue
+            if len(adjacency[start]) == 1:
+                total[0] += 1
+                inside[0] += 1
+                continue
+            begin = front = end
+            queue[end] = start
+            end += 1
+            parent[start] = centroid
+            freq = []
+            path = True
+            while front < end:
+                stop = end
+                freq.append(stop - front)
+                for i in range(front, stop):
+                    u = queue[i]
+                    sizes[u] = 1
+                    p = parent[u]
+                    before = end
+                    for v in adjacency[u]:
+                        if v != p and not removed[v]:
+                            parent[v] = u
+                            queue[end] = v
+                            end += 1
+                    if end - before + (u != start) > 2:
+                        path = False
+                front = stop
+            if path:
+                count = end - begin
+                for i in range(1, count):
+                    result[i] += count - i
+            else:
+                tasks.append((begin, end))
+            if len(total) < len(freq):
+                total.extend([0] * (len(freq) - len(total)))
+                inside.extend([0] * ((len(freq) << 1) - 1 - len(inside)))
+            for i in range(len(freq)):
+                total[i] += freq[i]
+            pairs = _square_convolution(freq)
+            for i in range(len(pairs)):
+                inside[i] += pairs[i]
+        for i in range(len(total)):
+            result[i + 1] += total[i]
+        pairs = _square_convolution(total)
+        for i in range(min(n - 2, len(pairs))):
+            result[i + 2] += (pairs[i] - inside[i]) >> 1
     return result
 
 
 def tree_distance_frequency(n: int, edges) -> list[int]:
-    """Return distance counts for the unweighted tree with ``n`` vertices and ``edges``.
-
-    The returned list has length ``n``; index ``d`` stores the number of
-    pairs ``u < v`` at distance ``d``, and index 0 is zero.
+    """Return a length-n list of pair counts by distance in the unweighted tree.
+    Each entry d counts pairs u < v at distance d. The iterable edges supplies
+    undirected vertex pairs.
 
     Constraints:
-        0 <= n.
-        The edges form an undirected tree on vertices 0 through n - 1.
+        n >= 0. The vertices are numbered from 0 to n - 1.
 
     Time:
-        O(N^2) for n <= 512.
-        O(N log N + M(N log N) log N) bit operations otherwise,
-        where M(B) is the cost of multiplying B-bit integers.
+        O(N^2) for N <= 192. Otherwise the time is
+        O(N log N + M(N log N) log N) bit operations, where M(B) is the cost
+        of multiplying B-bit integers.
 
     Space:
         O(N log N) bits in addition to the adjacency list.
@@ -167,7 +165,7 @@ def tree_distance_frequency(n: int, edges) -> list[int]:
     for first, second in edges:
         adjacency[first].append(second)
         adjacency[second].append(first)
-    if n > 512:
+    if n > 192:
         return _tree_distance_frequency_fast(adjacency)
     result = [0] * n
     for start in range(n):
