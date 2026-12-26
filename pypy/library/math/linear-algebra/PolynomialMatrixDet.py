@@ -2,12 +2,16 @@
 """Determinant of a polynomial matrix over a prime field."""
 
 
-def _det_mod(m):
-    if m == 998244353:
-        return 998244353
-    if m == 1000000007:
-        return 1000000007
-    return m
+def _det_subtract(r, p, c, mod):
+    if mod == 998244353:
+        for k in range(len(p)):
+            r[k] = (r[k] - c * p[k]) % 998244353
+    elif mod == 1000000007:
+        for k in range(len(p)):
+            r[k] = (r[k] - c * p[k]) % 1000000007
+    else:
+        for k in range(len(p)):
+            r[k] = (r[k] - c * p[k]) % mod
 
 
 def _monic_rows(a, mod):
@@ -38,9 +42,7 @@ def _monic_rows(a, mod):
                     for k in range(len(r)):
                         r[k] -= c * p[k]
                 else:
-                    for k in range(len(r)):
-                        mod = _det_mod(mod)
-                        r[k] = (r[k] - c * p[k]) % mod
+                    _det_subtract(r, p, c, mod)
             else:
                 shifts += 1
                 r = [x % mod for x in r[:size]]
@@ -61,9 +63,7 @@ def _monic_rows(a, mod):
                     for k in range(size):
                         r[k] -= c * p[k]
                 else:
-                    for k in range(size):
-                        mod = _det_mod(mod)
-                        r[k] = (r[k] - c * p[k]) % mod
+                    _det_subtract(r, p, c, mod)
         rows[j] = [r[k] % mod for k in range(size)]
     return rows, scale, shifts
 
@@ -113,23 +113,37 @@ def _concentrate(rows, d, mod):
                 r = rows[i]
                 b = u[cols[i][-1]]
                 if i == pivot:
-                    for k in range(size):
-                        mod = _det_mod(mod)
-                        w[k] = (w[k] - b * r[k]) % mod
+                    _det_subtract(w, r, b, mod)
                     continue
                 c = r[slot]
                 r[slot] = 0
                 w[slot] -= b * c
                 if i & mask:
-                    for k in range(size):
-                        mod = _det_mod(mod)
-                        w[k] -= b * r[k]
-                        r[k] = (r[k] - c * p[k]) % mod
+                    if mod == 998244353:
+                        for k in range(size):
+                            w[k] -= b * r[k]
+                            r[k] = (r[k] - c * p[k]) % 998244353
+                    elif mod == 1000000007:
+                        for k in range(size):
+                            w[k] -= b * r[k]
+                            r[k] = (r[k] - c * p[k]) % 1000000007
+                    else:
+                        for k in range(size):
+                            w[k] -= b * r[k]
+                            r[k] = (r[k] - c * p[k]) % mod
                 else:
-                    for k in range(size):
-                        mod = _det_mod(mod)
-                        w[k] = (w[k] - b * r[k]) % mod
-                        r[k] = (r[k] - c * p[k]) % mod
+                    if mod == 998244353:
+                        for k in range(size):
+                            w[k] = (w[k] - b * r[k]) % 998244353
+                            r[k] = (r[k] - c * p[k]) % 998244353
+                    elif mod == 1000000007:
+                        for k in range(size):
+                            w[k] = (w[k] - b * r[k]) % 1000000007
+                            r[k] = (r[k] - c * p[k]) % 1000000007
+                    else:
+                        for k in range(size):
+                            w[k] = (w[k] - b * r[k]) % mod
+                            r[k] = (r[k] - c * p[k]) % mod
             c = w[slot] % mod
             w[slot] = u[cols[0][-1]]
             for k in range(size):
@@ -150,8 +164,7 @@ def _concentrate(rows, d, mod):
             c = u[col[-h]]
             if c:
                 r = rows[i]
-                for k in range(size):
-                    w[k] = (w[k] - c * r[k]) % mod
+                _det_subtract(w, r, c, mod)
         rows[0] = w
         rows[pivot] = [x * inv % mod for x in u]
         rows[pivot][slots[0]] = inv
@@ -179,8 +192,7 @@ def _concentrate(rows, d, mod):
                         factors[i][t - j] = (
                             factors[i][t - j] - c * rows[pivot][donor[-j]]
                         ) % mod
-                    for k in range(size):
-                        r[k] = (r[k] - c * p[k]) % mod
+                    _det_subtract(r, p, c, mod)
         for k in range(min(h, len(cols[0]) - h)):
             idx = slots[h - k - 1]
             w[idx] = (w[idx] + u[cols[0][-h - k - 1]]) % mod
@@ -258,7 +270,9 @@ def _det_ntt998(a, size):
     return out
 
 
-def polynomial_matrix_det(a: list[list[list[int]]], mod: int) -> list[int]:
+def polynomial_matrix_det(
+    a: list[list[list[int]]], mod: int = 998244353
+) -> list[int]:
     """Return det(sum_i a[i] x^i) modulo mod, in ascending degree order.
 
     The result has length n*d+1, including trailing zeros.
