@@ -15,7 +15,7 @@ class CentroidDecomposition:
         The supplied edges form a tree.
 
     Time:
-        O(N) construction and O(N log N) build.
+        O(N) construction and O(N) build.
 
     Space:
         O(N).
@@ -43,9 +43,15 @@ class CentroidDecomposition:
         self._shift = n.bit_length()
 
     def add_edge(self, u: int, v: int) -> None:
-        """Add an undirected edge.
+        """Add an undirected edge between u and v.
+
+        Constraints:
+            0 <= u, v < n, before build.
 
         Time:
+            Amortized O(1).
+
+        Space:
             Amortized O(1).
         """
         self._edges.append((u << self._shift) | v)
@@ -54,9 +60,13 @@ class CentroidDecomposition:
         """Build the centroid tree.
 
         Calling build again after completion does nothing.
+        Ties favor the centroid closest to the component entry vertex.
+
+        Constraints:
+            The supplied edges form a tree.
 
         Time:
-            O(N log N).
+            O(N).
 
         Space:
             O(N).
@@ -90,81 +100,133 @@ class CentroidDecomposition:
         self._edges = None
         del cursor, edges
 
-        centroid_parent = self.parent
-        centroid_depth = self.depth
-        tree_parent = [-1] * n
-        subtree_size = [1] * n
-        tasks = [0]
-        append_task = tasks.append
-        pop_task = tasks.pop
-
-        while tasks:
-            task = pop_task()
-            component_start = task & mask
-            c_parent = (task >> shift) - 1
-
-            order = [component_start]
-            tree_parent[component_start] = -1
-            subtree_size[component_start] = 1
-            i = 0
-            while i < len(order):
-                u = order[i]
-                for j in range(offset[u], offset[u + 1]):
-                    v = to[j]
-                    if (
-                        v != tree_parent[u]
-                        and centroid_parent[v] == -2
-                    ):
-                        tree_parent[v] = u
-                        subtree_size[v] = 1
-                        order.append(v)
-                i += 1
-
-            i = len(order) - 1
-            while i:
-                u = order[i]
-                subtree_size[tree_parent[u]] += subtree_size[u]
-                i -= 1
-
-            component_size = len(order)
-            centroid = component_start
-            while True:
-                next_centroid = -1
-                for j in range(
-                    offset[centroid],
-                    offset[centroid + 1],
-                ):
-                    v = to[j]
-                    if (
-                        centroid_parent[v] == -2
-                        and tree_parent[v] == centroid
-                        and subtree_size[v] * 2 > component_size
-                    ):
-                        next_centroid = v
-                        break
-                if next_centroid < 0:
-                    break
-                centroid = next_centroid
-
-            centroid_parent[centroid] = c_parent
-            if c_parent < 0:
-                self.root = centroid
-                centroid_depth[centroid] = 0
-            else:
-                centroid_depth[centroid] = (
-                    centroid_depth[c_parent] + 1
-                )
-
-            encoded_parent = (centroid + 1) << shift
-            for j in range(offset[centroid], offset[centroid + 1]):
+        parent = self.parent
+        depth = self.depth
+        up = [-1] * n
+        order = [0]
+        for u in order:
+            for j in range(offset[u], offset[u + 1]):
                 v = to[j]
-                if centroid_parent[v] == -2:
-                    append_task(encoded_parent | v)
+                if v != up[u]:
+                    up[v] = u
+                    order.append(v)
+
+        size = [1] * n
+        heavy = [-1] * n
+        for i in range(n - 1, 0, -1):
+            v = order[i]
+            u = up[v]
+            size[u] += size[v]
+            if heavy[u] < 0 or size[v] > size[heavy[u]]:
+                heavy[u] = v
+
+        pos = [0] * n
+        head = [0] * n
+        stack = [0]
+        i = 0
+        while stack:
+            u = stack.pop()
+            first = i
+            while u >= 0:
+                pos[u] = i
+                head[u] = first
+                order[i] = u
+                i += 1
+                h = heavy[u]
+                if h >= 0 and size[u] > size[h] + 1:
+                    for j in range(offset[u], offset[u + 1]):
+                        v = to[j]
+                        if v != up[u] and v != h:
+                            stack.append(v)
+                u = h
+        del heavy
+
+        tasks = [(0, -1, [])]
+        while tasks:
+            top, prev, cuts = tasks.pop()
+            left = pos[top]
+            total = size[top]
+            entry = left
+            if prev >= 0 and left <= pos[prev] < left + total:
+                entry = pos[up[prev]]
+            rank = entry - left
+            for v in cuts:
+                total -= size[v]
+                if pos[v] < entry:
+                    rank -= size[v]
+
+            half = total >> 1
+            mid = left + half
+            if total == half * 2 and rank < half:
+                mid -= 1
+            for v in cuts:
+                if pos[v] > mid:
+                    break
+                mid += size[v]
+
+            hi = mid
+            while True:
+                lo = max(left, head[order[hi]])
+                l = lo
+                r = hi + 1
+                while l < r:
+                    i = (l + r) >> 1
+                    count = size[order[i]]
+                    end = i + count
+                    for v in cuts:
+                        if i < pos[v] < end:
+                            count -= size[v]
+                    if count * 2 > total or (
+                        count * 2 == total and i <= entry < end
+                    ):
+                        l = i + 1
+                    else:
+                        r = i
+                if l > lo:
+                    break
+                hi = pos[up[order[lo]]]
+
+            c = order[l - 1]
+            parent[c] = prev
+            if prev < 0:
+                self.root = c
+                depth[c] = 0
+            else:
+                depth[c] = depth[prev] + 1
+
+            a = 0
+            while a < len(cuts) and pos[cuts[a]] < pos[c]:
+                a += 1
+            b = a
+            j = pos[c] + 1
+            end = pos[c] + size[c]
+            while j < end:
+                v = order[j]
+                j += size[v]
+                if b < len(cuts) and cuts[b] == v:
+                    b += 1
+                elif size[v] == 1:
+                    parent[v] = c
+                    depth[v] = depth[c] + 1
+                else:
+                    k = b
+                    while b < len(cuts) and pos[cuts[b]] < j:
+                        b += 1
+                    tasks.append((v, c, cuts[k:b]))
+            if c != top:
+                cuts[a:b] = [c]
+                tasks.append((top, c, cuts))
 
     def size(self) -> int:
         """Return the number of vertices.
 
+        Constraints:
+            None.
+
         Time:
+            O(1).
+
+        Space:
             O(1).
         """
         return self.n
@@ -174,7 +236,13 @@ class CentroidDecomposition:
 
         Return -1 if v is the centroid-tree root.
 
+        Constraints:
+            0 <= v < n, after build.
+
         Time:
+            O(1).
+
+        Space:
             O(1).
         """
         return self.parent[v]
@@ -182,7 +250,13 @@ class CentroidDecomposition:
     def centroid_depth(self, v: int) -> int:
         """Return v's depth in the centroid tree.
 
+        Constraints:
+            0 <= v < n, after build.
+
         Time:
+            O(1).
+
+        Space:
             O(1).
         """
         return self.depth[v]
@@ -191,6 +265,9 @@ class CentroidDecomposition:
         """Return centroid ancestors from v to the root.
 
         The result includes v itself.
+
+        Constraints:
+            0 <= v < n, after build.
 
         Time:
             O(log N).
