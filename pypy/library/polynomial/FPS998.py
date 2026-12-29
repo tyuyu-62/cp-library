@@ -1606,6 +1606,203 @@ def online_convolution(
     return f
 
 
+_RELAXED_BLOCK = 128
+
+
+class _RelaxedProduct:
+    __slots__ = ("_a", "_c", "_spectra")
+
+    def __init__(self, n: int) -> None:
+        """Reserve space for the first n product coefficients.
+
+        Constraints: 0 <= n <= 2^23.
+        Time: O(n).
+        Space: O(n).
+        """
+        self._a = []
+        self._c = [0] * n
+        self._spectra = {}
+
+    def pending(self) -> int:
+        """Return sum(a[j]*b[i-j] for 1 <= j < i) modulo 998244353 before adding index i.
+        Here b = a for RelaxedSquare and the sum is zero for i = 0 or 1.
+
+        Constraints: i is the number of additions so far, i < n.
+        Time: O(1).
+        Space: O(1).
+        """
+        return self._c[len(self._a)]
+
+    def get(self, i: int) -> int:
+        """Return the finalized product coefficient of degree i modulo 998244353.
+
+        Constraints: 0 <= i < number of additions so far.
+        Time: O(1).
+        Space: O(1).
+        """
+        return self._c[i]
+
+    def _update_block(self, b):
+        a = self._a
+        c = self._c
+        end = len(a)
+        length = end & -end
+        count = min(length, len(c) - end)
+        if length == end:
+            x = a.copy()
+            _butterfly_blocks(x, 0)
+            if a is b:
+                y = x
+            else:
+                y = b.copy()
+                _butterfly_blocks(y, 0)
+            if end > _RELAXED_BLOCK and end + end // 2 < len(c):
+                self._spectra[end] = x, y
+                x = x.copy()
+            _multiply_blocks(x, y)
+            _butterfly_blocks_inv(x)
+            scale = MOD - (MOD - 1) // (end >> 2)
+            for j in range(count):
+                c[end + j] = (x[j] * scale - c[j]) % MOD
+            return
+
+        size = length << 1
+        u, v = self._spectra[size]
+        x = a[end - length:] + [0] * length
+        _butterfly_blocks(x, 1)
+        _multiply_blocks(x, v)
+        scale = MOD - (MOD - 1) // (size >> 2)
+        if a is b:
+            scale = scale * 2 % MOD
+        else:
+            y = b[end - length:] + [0] * length
+            _butterfly_blocks(y, 1)
+            _multiply_blocks(y, u)
+            for j in range(size):
+                x[j] = (x[j] + y[j]) % MOD
+        _butterfly_blocks_inv(x)
+        for j in range(count):
+            c[end + j] = (c[end + j] + x[length + j] * scale) % MOD
+
+
+class RelaxedConvolution(_RelaxedProduct):
+    """Multiply two streams of coefficients modulo 998244353 in increasing degree order.
+
+    Constraints: 0 <= n <= 2^23.
+    Time: O(n log^2 n) for n additions.
+    Space: O(n).
+    """
+
+    __slots__ = ("_b",)
+
+    def __init__(self, n: int) -> None:
+        """Reserve space for the first n product coefficients.
+
+        Constraints: 0 <= n <= 2^23.
+        Time: O(n).
+        Space: O(n).
+        """
+        super().__init__(n)
+        self._b = []
+
+    def add(self, a: int, b: int) -> int:
+        """Append a and b at index i and return sum(a[j]*b[i-j] for 0 <= j <= i) modulo 998244353.
+
+        Constraints: 0 <= a, b < 998244353, at most n additions.
+        Time: O(log^2 n) amortized, O(n log n) worst case.
+        Space: O(n) worst case.
+        """
+        left = self._a
+        right = self._b
+        c = self._c
+        i = len(left)
+        value = (c[i] + a * right[0] + b * left[0]) % MOD if i else a * b % MOD
+        c[i] = value
+        left.append(a)
+        right.append(b)
+        end = i + 1
+        if end < len(c):
+            r = end & (_RELAXED_BLOCK - 1)
+            if not r:
+                self._update_block(right)
+            else:
+                if end < _RELAXED_BLOCK:
+                    r = (end - 1) >> 1
+                    if not end & 1:
+                        c[end] = left[end >> 1] * right[end >> 1] % MOD
+                total = c[end]
+                j = 1
+                while j + 3 <= r:
+                    total = (
+                        total
+                        + left[j] * right[end - j] + right[j] * left[end - j]
+                        + left[j + 1] * right[end - j - 1] + right[j + 1] * left[end - j - 1]
+                        + left[j + 2] * right[end - j - 2] + right[j + 2] * left[end - j - 2]
+                        + left[j + 3] * right[end - j - 3] + right[j + 3] * left[end - j - 3]
+                    ) % MOD
+                    j += 4
+                while j <= r:
+                    total += left[j] * right[end - j] + right[j] * left[end - j]
+                    j += 1
+                c[end] = total % MOD
+        return value
+
+
+class RelaxedSquare(_RelaxedProduct):
+    """Square a stream of coefficients modulo 998244353 in increasing degree order.
+
+    Constraints: 0 <= n <= 2^23.
+    Time: O(n log^2 n) for n additions.
+    Space: O(n).
+    """
+
+    __slots__ = ()
+
+    def add(self, a: int) -> int:
+        """Append a at index i and return sum(a[j]*a[i-j] for 0 <= j <= i) modulo 998244353.
+
+        Constraints: 0 <= a < 998244353, at most n additions.
+        Time: O(log^2 n) amortized, O(n log n) worst case.
+        Space: O(n) worst case.
+        """
+        left = self._a
+        c = self._c
+        i = len(left)
+        value = (c[i] + 2 * a * left[0]) % MOD if i else a * a % MOD
+        c[i] = value
+        left.append(a)
+        end = i + 1
+        if end < len(c):
+            r = end & (_RELAXED_BLOCK - 1)
+            if not r:
+                self._update_block(left)
+            else:
+                if end < _RELAXED_BLOCK:
+                    r = (end - 1) >> 1
+                    if not end & 1:
+                        c[end] = left[end >> 1] * left[end >> 1] % MOD
+                total = 0
+                j = 1
+                while j + 7 <= r:
+                    total = (
+                        total
+                        + left[j] * left[end - j]
+                        + left[j + 1] * left[end - j - 1]
+                        + left[j + 2] * left[end - j - 2]
+                        + left[j + 3] * left[end - j - 3]
+                        + left[j + 4] * left[end - j - 4]
+                        + left[j + 5] * left[end - j - 5]
+                        + left[j + 6] * left[end - j - 6]
+                        + left[j + 7] * left[end - j - 7]
+                    ) % MOD
+                    j += 8
+                while j <= r:
+                    total += left[j] * left[end - j]
+                    j += 1
+                c[end] = (c[end] + 2 * (total % MOD)) % MOD
+        return value
+
+
 def _trim(a: list[int]) -> list[int]:
     while a and not a[-1]:
         a.pop()
