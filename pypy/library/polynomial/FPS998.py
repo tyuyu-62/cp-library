@@ -2821,6 +2821,14 @@ def multipoint_evaluation(
             values[i] = value
         return values
 
+    buffers, root = _multipoint_tree(points)
+    inverse = fps_inv(root, len(polynomial))
+    inverse.reverse()
+    return _multipoint_apply(n, buffers, inverse, polynomial)
+
+
+def _multipoint_tree(points):
+    n = len(points)
     height = (n - 1).bit_length()
     size = 1 << height
     work = array("i", bytes(size << 3))
@@ -3032,10 +3040,13 @@ def multipoint_evaluation(
         scale * size % MOD
     )
     root_polynomial.reverse()
+    return buffers, root_polynomial
 
+
+def _multipoint_apply(n, buffers, inverse, polynomial):
+    height = len(buffers)
+    size = 1 << height
     degree = len(polynomial)
-    inverse = fps_inv(root_polynomial, degree)
-    inverse.reverse()
     values = _convolution(inverse, polynomial)
     values = values[degree - 1:degree - 1 + size]
     if len(values) < size:
@@ -5747,6 +5758,173 @@ class FPSMatrix:
         return self._from_rows(_matrix_window_product(self._rows, other._rows, lo, hi), hi)
 
 
+def _partial_fraction_values(points, p):
+    n = len(points)
+    short = len(p) <= 16
+    values = None
+    if n <= (512 if short else 256):
+        denominators = [1] * n
+        for i in range(n):
+            x = points[i]
+            value = 1
+            for j in range(i):
+                delta = x - points[j]
+                value = value * delta % MOD
+                denominators[j] = denominators[j] * -delta % MOD
+            denominators[i] = value
+        scale = 1
+    else:
+        buffers, root = _multipoint_tree(points)
+        inverse = fps_inv(root, n)
+        inverse.reverse()
+        scale = root[0]
+        derivative = [(n - i) * root[i] % MOD for i in range(n - 1, -1, -1)]
+        if not short:
+            numerator = [0] * (n - len(p)) + p[::-1]
+            values = _multipoint_apply(n, buffers.copy(), inverse, numerator)
+        denominators = _multipoint_apply(n, buffers, inverse, derivative)
+
+    if values is None:
+        values = [0] * n
+        shift = n - len(p)
+        for i in range(n):
+            x = points[i]
+            value = 0
+            for c in p:
+                value = (value * x + c) % MOD
+            values[i] = value * _pow998(x, shift) % MOD
+
+    prefix = [1] * n
+    product = 1
+    for i in range(n):
+        prefix[i] = product
+        product = product * denominators[i] % MOD
+    reciprocal = _inv998(product) * scale % MOD
+    for i in range(n - 1, -1, -1):
+        values[i] = values[i] * prefix[i] % MOD * reciprocal % MOD
+        reciprocal = reciprocal * denominators[i] % MOD
+    return values
+
+
+class PartialFraction:
+    """Represent P(x) / prod(1 - A[i]*x) modulo 998244353.
+
+    Constraints:
+        N = len(A) >= 1. The A[i] are distinct and nonzero modulo 998244353.
+        deg(P) < N. Required NTT lengths are at most 2^23.
+
+    Time:
+        See each operation.
+
+    Space:
+        O(N) retained.
+    """
+
+    __slots__ = ("_points", "_coefficients")
+
+    def __init__(self, A: list[int], P: list[int] | int = 1) -> None:
+        """Build F(x) = P(x) / prod(1 - A[i]*x).
+        P is a constant or a coefficient list in increasing degree order.
+
+        Constraints:
+            A and P satisfy the class constraints.
+
+        Time:
+            O(N log^2(N + 1)).
+
+        Space:
+            O(N log(N + 1)) during construction.
+        """
+        self._points = [x % MOD for x in A]
+        p = _trim([P % MOD] if isinstance(P, int) else [c % MOD for c in P])
+        self._coefficients = (
+            _partial_fraction_values(self._points, p) if p else [0] * len(A)
+        )
+
+    def coefficients(self) -> list[int]:
+        """Return a copy of C in input order such that F(x) = sum(C[i] / (1 - A[i]*x)).
+
+        Constraints:
+            No additional constraints.
+
+        Time:
+            O(N).
+
+        Space:
+            O(N).
+        """
+        return self._coefficients.copy()
+
+    def calc_kth(self, k: int) -> int:
+        """Return the coefficient of x**k, or zero for negative k.
+
+        Constraints:
+            k is an integer.
+
+        Time:
+            O(N log(min(abs(k), MOD) + 2)).
+
+        Space:
+            O(1).
+        """
+        if k < 0:
+            return 0
+        k %= MOD - 1
+        total = 0
+        for x, c in zip(self._points, self._coefficients):
+            total += c * _pow998(x, k) % MOD
+        return total % MOD
+
+    __getitem__ = calc_kth
+
+    def calc_sparse(self, terms: list[tuple[int, int]], queries: list[int]) -> list[int]:
+        """Return coefficients of B(x)*F(x) at the requested degrees in query order.
+        Each (degree, coefficient) in terms contributes one term of B; duplicates add.
+
+        Constraints:
+            Term degrees are nonnegative. Negative queries give zero.
+
+        Time:
+            O(S log(S + 1) + N S log(min(M, MOD) + 2)) for S terms and
+            queries in total and maximum absolute degree M.
+
+        Space:
+            O(S).
+        """
+        result = [0] * len(queries)
+        if not queries or not terms:
+            return result
+        limit = max(queries)
+        events = []
+        for s, b in terms:
+            if s <= limit:
+                b %= MOD
+                if b:
+                    events.append((s, -1, b))
+        if not events:
+            return result
+        events.extend((k, i, 0) for i, k in enumerate(queries) if k >= 0)
+        events.sort()
+        last = 0
+        for j, (k, index, b) in enumerate(events):
+            events[j] = ((k - last) % (MOD - 1), index, b)
+            last = k
+        for x, c in zip(self._points, self._coefficients):
+            if not c:
+                continue
+            value = 0
+            for gap, index, b in events:
+                if gap and value:
+                    value = value * _pow998(x, gap) % MOD
+                if index < 0:
+                    value += b
+                    if value >= MOD:
+                        value -= MOD
+                else:
+                    result[index] = (result[index] + c * value) % MOD
+        return result
+
+
 class BostanMori:
     """Represent an exact rational Laurent series modulo 998244353.
     Arithmetic accepts another BostanMori, a polynomial coefficient list, or an integer.
@@ -6448,6 +6626,59 @@ class RelaxedEulerTransform:
         value = self._product.add(sums[i] % MOD, self._last)
         self._last = value * self._inverse[i] % MOD
         return self._last
+
+
+def binomial_product_sparse(
+    factors: list[tuple[int, int]], limit: int
+) -> list[tuple[int, int]]:
+    """Expand prod(1 - c*x**d) for (c, d) in factors modulo 998244353.
+    Return nonzero (degree, coefficient) pairs through limit in increasing degree order.
+
+    Constraints:
+        limit >= 0 and d > 0.
+
+    Time:
+        O(sum S_i), where S_i is the number of retained terms after i
+        factors, including S_0 = 1. Worst case O(2^len(factors)).
+
+    Space:
+        O(max S_i).
+    """
+    terms = [(0, 1)]
+    for c, d in factors:
+        if d > limit:
+            continue
+        c = -c % MOD
+        if not c:
+            continue
+        n = len(terms)
+        if d > terms[-1][0]:
+            bound = limit - d
+            for j in range(n):
+                s, b = terms[j]
+                if s > bound:
+                    break
+                terms.append((s + d, c * b % MOD))
+            continue
+        merged = []
+        i = 0
+        for s, b in terms:
+            s += d
+            if s > limit:
+                break
+            while i < n and terms[i][0] < s:
+                merged.append(terms[i])
+                i += 1
+            value = c * b
+            if i < n and terms[i][0] == s:
+                value += terms[i][1]
+                i += 1
+            value %= MOD
+            if value:
+                merged.append((s, value))
+        merged.extend(terms[i:])
+        terms = merged
+    return terms
 
 
 class BinomialProduct:
