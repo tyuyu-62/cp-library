@@ -902,6 +902,16 @@ def fps_log(
     return fps_integral(fps_div(derivative, a, deg - 1))
 
 
+def _integer_inverses(n):
+    inverse = [0] * (n + 1)
+    if n:
+        inverse[1] = 1
+    for i in range(2, n + 1):
+        quotient, remainder = divmod(MOD, i)
+        inverse[i] = MOD - inverse[remainder] * quotient % MOD
+    return inverse
+
+
 def fps_exp(
     a: list[int],
     deg: int = -1,
@@ -920,6 +930,10 @@ def fps_exp(
     """
     if deg < 0:
         deg = len(a)
+    return _fps_exp(a, deg, None)
+
+
+def _fps_exp(a, deg, inverse):
     if not deg:
         return []
     limit = min(len(a), deg)
@@ -928,13 +942,8 @@ def fps_exp(
     if limit <= 1:
         return [1] + [0] * (deg - 1)
     small = deg <= 32 or limit <= 17
-    inverse = [0] * deg
-    inverse[1] = 1
-    for i in range(2, deg):
-        quotient, remainder = divmod(MOD, i)
-        inverse[i] = (
-            MOD - inverse[remainder] * quotient % MOD
-        )
+    if inverse is None:
+        inverse = _integer_inverses(deg - 1)
 
     initial = deg if small else 16
     derivative = [i * a[i] % MOD for i in range(1, min(limit, initial))]
@@ -6324,6 +6333,123 @@ class GeneratingFunction:
         return [value * fac[i] % mod for i, value in enumerate(a)]
 
 
+def _euler_sums(a, deg):
+    sums = [0] * deg
+    for d in range(1, min(len(a), deg)):
+        if a[d]:
+            weight = d * a[d] % MOD
+            for j in range(d, deg, d):
+                sums[j] += weight
+    return sums
+
+
+def _euler_exp(sums):
+    n = len(sums)
+    if not n:
+        return []
+    if not any(sums):
+        sums[0] = 1
+        return sums
+    inverse = _integer_inverses(n - 1)
+    for i in range(1, n):
+        sums[i] = sums[i] % MOD * inverse[i] % MOD
+    if not any(sums[1:(n + 1) // 2]):
+        sums[0] = 1
+        return sums
+    return _fps_exp(sums, n, inverse)
+
+
+def euler_transform(a: list[int], deg: int = -1) -> list[int]:
+    """Return the first deg coefficients of product (1 - x^i)^(-a[i]) for i >= 1.
+    a[i] counts types of weight i modulo 998244353, with missing entries treated as zero.
+
+    Constraints:
+        a is empty or a[0] == 0. 0 <= deg <= 2^23, or -1 to use len(a).
+
+    Time:
+        O(deg log(deg + 1)).
+
+    Space:
+        O(deg).
+    """
+    if deg < 0:
+        deg = len(a)
+    return _euler_exp(_euler_sums(a, deg))
+
+
+def inverse_euler_transform(a: list[int], deg: int = -1) -> list[int]:
+    """Return deg coefficients b with b[0] = 0 and product (1 - x^i)^(-b[i]) = a mod x^deg.
+    The product starts at i = 1 and missing coefficients of a are zero.
+
+    Constraints:
+        Coefficients are modulo 998244353 and a[0] == 1 unless deg is zero.
+        0 <= deg <= 2^23, or -1 to use len(a).
+
+    Time:
+        O(deg log(deg + 1)).
+
+    Space:
+        O(deg).
+    """
+    if deg < 0:
+        deg = len(a)
+    if deg <= 1 or len(a) == 1:
+        return [0] * deg
+    sums = fps_div(fps_diff(a[:deg]), a, deg - 1)
+    for d in range(1, (deg + 1) // 2):
+        weight = sums[d - 1] % MOD
+        if weight:
+            for j in range(2 * d - 1, deg - 1, d):
+                sums[j] -= weight
+    result = _integer_inverses(deg - 1)
+    for d in range(1, deg):
+        result[d] = sums[d - 1] % MOD * result[d] % MOD
+    return result
+
+
+class RelaxedEulerTransform:
+    """Compute the Euler transform modulo 998244353 one positive degree at a time.
+
+    Constraints: 0 <= n <= 2^23.
+    Time: O(n log^2(n + 1)) for n additions.
+    Space: O(n).
+    """
+
+    __slots__ = ("_product", "_sums", "_inverse", "_i", "_last")
+
+    def __init__(self, n: int) -> None:
+        """Reserve space for n additions, starting at weight 1.
+
+        Constraints: 0 <= n <= 2^23.
+        Time: O(n).
+        Space: O(n).
+        """
+        self._product = RelaxedConvolution(n)
+        self._sums = [0] * (n + 1)
+        self._inverse = _integer_inverses(n)
+        self._i = 0
+        self._last = 1
+
+    def add(self, a: int) -> int:
+        """On call i, register a[i] = a types of weight i and return the coefficient
+        of x^i in product (1 - x^j)^(-a[j]) over 1 <= j <= i, modulo 998244353.
+
+        Constraints: 1 <= i <= n. Counts are reduced modulo 998244353.
+        Time: O(n/i) plus amortized O(log^2(n + 1)), O(n log(n + 1)) worst case.
+        Space: O(n) worst case.
+        """
+        i = self._i + 1
+        self._i = i
+        sums = self._sums
+        weight = i * a % MOD
+        if weight:
+            for j in range(i, len(sums), i):
+                sums[j] += weight
+        value = self._product.add(sums[i] % MOD, self._last)
+        self._last = value * self._inverse[i] % MOD
+        return self._last
+
+
 class BinomialProduct:
     """Accumulate factors 1 - c*x**d and their reciprocals modulo 998244353.
 
@@ -6411,26 +6537,11 @@ class BinomialProduct:
         n = self._n
         if n <= 1:
             return [1] * n
-        logarithm = [0] * n
-        for d, count in enumerate(self._unit):
-            if count:
-                weight = count * d
-                for j in range(d, n, d):
-                    logarithm[j] += weight
+        logarithm = _euler_sums(self._unit, n)
         for (c, d), count in self._factors.items():
             if count:
                 weight = count * d % MOD
                 for j in range(d, n, d):
                     weight = weight * c % MOD
                     logarithm[j] = (logarithm[j] + weight) % MOD
-        if not any(logarithm):
-            return [1] + [0] * (n - 1)
-        inverse = [0, 1] + [0] * (n - 2)
-        for i in range(2, n):
-            inverse[i] = MOD - MOD // i * inverse[MOD % i] % MOD
-        for i in range(1, n):
-            logarithm[i] = logarithm[i] * inverse[i] % MOD
-        if not any(logarithm[1:(n + 1) // 2]):
-            logarithm[0] = 1
-            return logarithm
-        return fps_exp(logarithm, n)
+        return _euler_exp(logarithm)
