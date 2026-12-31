@@ -330,6 +330,83 @@ class Combination:
             return int(not k)
         return self.C(n + k - 1, k)
 
+    def ballot(self, a: int, b: int, d: int = 1) -> int:
+        """Count sequences of a steps +1 and b steps -d with nonnegative prefix sums.
+
+        Constraints:
+            d >= 1 and a + b < mod. Negative step counts give zero.
+
+        Time:
+            O(1) if cached, otherwise O(a + b + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(a + b).
+        """
+        if b < 0 or a < d * b:
+            return 0
+        n = a + b
+        return (self.C(n, b) - d * self.C(n, b - 1)) % self._modulus()
+
+    def catalan(self, n: int, m: int = 1) -> int:
+        """Return the coefficient of x^n in the m-th power of the Catalan generating function.
+        For m = 0, the result is one if n = 0 and zero otherwise.
+
+        Constraints:
+            2*n + m - 1 < mod for n, m > 0. Negative arguments give zero.
+
+        Time:
+            O(1) if cached, otherwise O(n + m + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n + m).
+        """
+        if n < 0 or m < 0:
+            return 0
+        if not n or not m:
+            return int(not n)
+        return self.ballot(n + m - 1, n)
+
+    def narayana(self, n: int, k: int) -> int:
+        """Count balanced strings of n parenthesis pairs containing exactly k occurrences of '()'.
+
+        Constraints:
+            n < mod. The empty string contributes one at (0, 0).
+
+        Time:
+            O(1) if cached, otherwise O(n + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n).
+        """
+        if k < 1 or k > n:
+            return int(n == k == 0)
+        mod = self._modulus()
+        return self.C(n, k) * self.C(n, k - 1) % mod * self.inv(n) % mod
+
+    def multinomial(self, counts: list[int]) -> int:
+        """Count distinct arrangements with the given multiplicities, including one for empty counts.
+
+        Constraints:
+            sum(counts) < mod. A negative multiplicity gives zero.
+
+        Time:
+            O(k + 1) if cached for k counts, otherwise O(k + sum(counts) + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(sum(counts)).
+        """
+        n = 0
+        for count in counts:
+            if count < 0:
+                return 0
+            n += count
+        self.make_table(n)
+        ifac = self._ifac
+        result = self._fac[n]
+        for count in counts:
+            result = result * ifac[count] % self._modulus()
+        return result
+
     def fac(self, n: int) -> int:
         """Return n factorial.
 
