@@ -11,7 +11,8 @@ class Combination:
         mod is prime and all factorial indices are smaller than mod.
 
     Time:
-        O(N) construction and amortized extension.
+        O(N + log mod) construction. For fixed mod, growing through index n
+        costs O(n) in total up to 2 * 10 ** 7, then O(n) per expansion.
 
     Space:
         O(N).
@@ -38,6 +39,8 @@ class Combination:
     def make_table(self, n: int) -> None:
         """Extend the factorial and inverse factorial tables through n.
 
+        Above 2 * 10 ** 7, each expansion ends exactly at the requested index.
+
         Constraints:
             0 <= n < mod.
 
@@ -52,7 +55,7 @@ class Combination:
         if now > n:
             return
         mod = self._mod
-        n = max(n, min(now << 1, mod - 1))
+        n = max(n, min(now << 1, 2 * 10 ** 7, mod - 1))
         fac = [1] * (n + 1)
         ifac = [1] * (n + 1)
         fac[:now] = self._fac
@@ -321,8 +324,14 @@ class Combination:
     def H(self, n: int, k: int) -> int:
         """Return the number of size-k multisets from n kinds.
 
+        Constraints:
+            n + k - 1 < mod when n > 0 and k >= 0.
+
         Time:
-            Amortized O(1).
+            O(1) if cached, otherwise O(n + k + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n + k).
         """
         if n < 0 or k < 0:
             return 0
@@ -410,8 +419,14 @@ class Combination:
     def fac(self, n: int) -> int:
         """Return n factorial.
 
+        Constraints:
+            0 <= n < mod.
+
         Time:
-            Amortized O(1).
+            O(1) if cached, otherwise O(n + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n).
         """
         self.make_table(n)
         return self._fac[n]
@@ -419,8 +434,14 @@ class Combination:
     def ifac(self, n: int) -> int:
         """Return the inverse of n factorial.
 
+        Constraints:
+            0 <= n < mod.
+
         Time:
-            Amortized O(1).
+            O(1) if cached, otherwise O(n + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n).
         """
         self.make_table(n)
         return self._ifac[n]
@@ -480,8 +501,14 @@ class Combination:
     def iH(self, n: int, k: int) -> int:
         """Return the inverse of H(n, k).
 
+        Constraints:
+            n + k - 1 < mod when n > 0 and k >= 0.
+
         Time:
-            Amortized O(1).
+            O(1) if cached, otherwise O(n + k + log mod).
+
+        Space:
+            O(1) if cached, otherwise O(n + k).
         """
         if n < 0 or k < 0:
             return 0
